@@ -29,6 +29,7 @@ DEFAULT_GLOBAL: dict[str, Any] = {
         "session_entity_ttl_seconds": 120,
         "max_candidates": 3,
         "member_rate_limit_per_minute": 30,
+        "golden_set_min_hit_rate": 0.9,
         "voice_enabled": True,
         "voice_max_group_actions": 50,
         "voice_default_steps": {

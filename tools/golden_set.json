@@ -1,0 +1,43 @@
+{
+  "items": [
+    { "text": "关掉客厅的灯", "mode": "control", "expected": "light.turn_off", "room": "客厅" },
+    { "text": "把客厅灯关了", "mode": "control", "expected": "light.turn_off", "room": "客厅" },
+    { "text": "客厅灯关一下", "mode": "control", "expected": "light.turn_off", "room": "客厅" },
+    { "text": "打开卧室灯", "mode": "control", "expected": "light.turn_on", "room": "卧室" },
+    { "text": "全屋灯关掉", "mode": "control", "expected": "light.turn_off", "room": "全屋" },
+    { "text": "关闭厨房的灯", "mode": "control", "expected": "light.turn_off", "room": "厨房" },
+    { "text": "关空调", "mode": "control", "expected": "climate.turn_off", "room": "" },
+    { "text": "把客厅空调调到26度", "mode": "control", "expected": "climate.set_temperature", "room": "客厅" },
+    { "text": "空调调到二十六度", "mode": "control", "expected": "climate.set_temperature", "room": "" },
+    { "text": "客厅空调设为制热模式", "mode": "control", "expected": "climate.set_hvac_mode", "room": "客厅" },
+    { "text": "打开窗帘", "mode": "control", "expected": "cover.open_cover", "room": "" },
+    { "text": "关上客厅窗帘", "mode": "control", "expected": "cover.close_cover", "room": "客厅" },
+    { "text": "暂停电视", "mode": "control", "expected": "media_player.media_pause", "room": "" },
+    { "text": "继续播放音乐", "mode": "control", "expected": "media_player.media_play", "room": "" },
+    { "text": "把客厅灯亮度调到30%", "mode": "control", "expected": "light.turn_on", "room": "客厅" },
+    { "text": "开锁", "mode": "control", "expected": "lock.unlock", "room": "" },
+    { "text": "锁门", "mode": "control", "expected": "lock.lock", "room": "" },
+    { "text": "/light off 客厅", "mode": "control", "expected": "light.turn_off", "room": "客厅" },
+    { "text": "/climate temp 26 客厅", "mode": "control", "expected": "climate.set_temperature", "room": "客厅" },
+    { "text": "客厅灯开着吗", "mode": "query", "expected": "state", "room": "客厅" },
+    { "text": "卧室灯关着吗", "mode": "query", "expected": "state", "room": "卧室" },
+    { "text": "客厅温度多少度", "mode": "query", "expected": "temperature", "room": "客厅" },
+    { "text": "卧室湿度是多少", "mode": "query", "expected": "humidity", "room": "卧室" },
+    { "text": "把灯关掉", "mode": "control", "expected": "light.turn_off", "room": "" },
+    { "text": "帮我打开客厅的灯", "mode": "control", "expected": "light.turn_on", "room": "客厅" },
+    { "text": "麻烦关掉卧室灯", "mode": "control", "expected": "light.turn_off", "room": "卧室" },
+    { "text": "全部灯都关掉", "mode": "control", "expected": "light.turn_off", "room": "全部" },
+    { "text": "客厅空调调至24度", "mode": "control", "expected": "climate.set_temperature", "room": "客厅" },
+
+    { "text": "执行回家场景", "mode": "control", "expected": "scene.turn_on", "room": "" },
+    { "text": "触发22点关灯自动化", "mode": "control", "expected": "automation.trigger", "room": "" },
+    { "text": "执行夜间清理脚本", "mode": "control", "expected": "script.turn_on", "room": "" },
+
+    { "text": "七点开灯", "mode": "bail", "expected": "", "room": "" },
+    { "text": "回家", "mode": "bail", "expected": "", "room": "" },
+    { "text": "客厅调亮一点", "mode": "bail", "expected": "", "room": "" },
+    { "text": "把客厅灯打开然后关闭卧室灯", "mode": "bail", "expected": "", "room": "" },
+
+    { "text": "空调调到最大", "mode": "clarify", "expected": "", "room": "" }
+  ]
+}
