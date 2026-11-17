@@ -554,8 +554,14 @@ async def test_scene_query_is_not_treated_as_control(env) -> None:
     assert env.adapter.calls == []
 
 
-async def test_clock_phrase_is_not_claimed(env) -> None:
-    assert await env.engine.route(admin(), "七点开灯") is None
+async def test_clock_phrase_is_claimed_as_schedule(env) -> None:
+    result = await env.engine.route(admin(), "七点开灯")
+
+    # 日程声称是执行期行为：不走快路径立即控制，而是登记为定时任务，不误执行任何动作
+    assert result is not None
+    assert result.status == "executed", result.reply
+    assert "定时" in result.reply, result.reply
+    assert result.actions == []
     assert env.adapter.calls == []
 
 

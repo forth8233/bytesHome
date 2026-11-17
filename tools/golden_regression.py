@@ -229,26 +229,32 @@ async def evaluate(items: list[dict], threshold: float):
     latencies: list[float] = []
     mis_exec: list[str] = []
 
-    # 逐条：control/query/bail 用 test()（纯预览，零执行）；clarify 用 route()（会话澄清路径）
+    # 逐条：control/query/bail 用 test()（纯预览，零执行）；clarify/schedule 用 route()（执行期语义）
     for it in items:
         mode = it["mode"]
         t0 = time.perf_counter()
         extra = {}
-        if mode == "clarify":
+        if mode in ("clarify", "schedule"):
             result = await engine.route(admin(), it["text"])
             status = getattr(result, "status", None)
             extra["status"] = status
+            extra["result"] = result
             detail = "status=%s" % status
-            ok = (status == "clarify")
+            ok = _check_route_mode(it, result)
         else:
             p = await engine.test(it["text"], admin())
             extra["payload"] = p
             ok = _check_item(it, p)
             detail = ""
         latencies.append((time.perf_counter() - t0) * 1000)
-        if mode != "control" and extra.get("payload") is not None:
+        if mode not in ("control", "clarify", "schedule") and extra.get("payload") is not None:
             if extra["payload"].get("actions"):
                 mis_exec.append(f"{it['text']}（mode={mode}）不应产生可执行 actions")
+        # 执行期模式（clarify/schedule）同样必须零误执行：actions 一律为空
+        if mode in ("clarify", "schedule"):
+            result = extra.get("result")
+            if result is not None and getattr(result, "actions", None):
+                mis_exec.append(f"{it['text']}（mode={mode}）route() 不应产生可执行 actions")
         rows.append({"item": it, "mode": mode, "ok": ok, "extra": extra, "detail": detail})
 
     # 全局误执行：整个评测过程零 call_service
@@ -322,11 +328,47 @@ def _check_item(it: dict, p: dict) -> bool:
     return False  # 未知 mode
 
 
+def _check_route_mode(it: dict, result) -> bool:
+    """执行期模式（用 engine.route() 的真实语义，而非 test() 预览）。
+
+    - clarify: 意图不唯一 → status='clarify'，且零 actions
+    - schedule: 时间/日程短语被声称成定时任务 → status='executed'，reply 含「定时」，
+        expected 若给出则校验其出现在 reply 中，且零 actions（登记而非立即执行）
+    """
+    mode = it["mode"]
+    status = getattr(result, "status", None)
+    if mode == "clarify":
+        if status != "clarify":
+            it["_fail_reason"] = f"期望 clarify 实得 {status}"
+            return False
+        if getattr(result, "actions", None):
+            it["_fail_reason"] = "clarify 不应产生可执行 actions"
+            return False
+        return True
+    if mode == "schedule":
+        if status != "executed":
+            it["_fail_reason"] = f"期望 executed（声称定时）实得 {status}"
+            return False
+        reply = getattr(result, "reply", "") or ""
+        if "定时" not in reply:
+            it["_fail_reason"] = f"reply 未含「定时」: {reply}"
+            return False
+        expected = it.get("expected", "")
+        if expected and expected not in reply:
+            it["_fail_reason"] = f"reply 期望含 {expected} 实得 {reply}"
+            return False
+        if getattr(result, "actions", None):
+            it["_fail_reason"] = "schedule 声称定时不应立即执行动作"
+            return False
+        return True
+    return False  # 未知执行期 mode
+
+
 def _fmt_row(r: dict) -> str:
     item = r["item"]
     status = "PASS" if r["ok"] else "FAIL"
     extra = ""
-    if r["mode"] == "clarify":
+    if r["mode"] in ("clarify", "schedule"):
         extra = f" → {r['extra'].get('status')}"
     elif r["mode"] in ("control", "query"):
         p = r["extra"].get("payload") or {}

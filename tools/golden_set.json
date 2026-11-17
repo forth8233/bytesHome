@@ -33,7 +33,7 @@
     { "text": "触发22点关灯自动化", "mode": "control", "expected": "automation.trigger", "room": "" },
     { "text": "执行夜间清理脚本", "mode": "control", "expected": "script.turn_on", "room": "" },
 
-    { "text": "七点开灯", "mode": "bail", "expected": "", "room": "" },
+    { "text": "七点开灯", "mode": "schedule", "expected": "07:00", "room": "" },
     { "text": "回家", "mode": "bail", "expected": "", "room": "" },
     { "text": "客厅调亮一点", "mode": "bail", "expected": "", "room": "" },
     { "text": "把客厅灯打开然后关闭卧室灯", "mode": "bail", "expected": "", "room": "" },
