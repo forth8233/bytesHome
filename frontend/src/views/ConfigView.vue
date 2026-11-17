@@ -61,6 +61,12 @@ const fpTestResult = ref(null)
 const fpTesting = ref(false)
 const ruleModal = ref(false)
 const aliasModal = ref(false)
+const versionModal = ref(false)
+const versionRule = ref(null)
+const versionItems = ref([])
+const versionLoading = ref(false)
+const versionDiff = ref(null)
+const rollbacking = ref(false)
 const ruleForm = reactive({
   id: null,
   name: '',
@@ -1283,6 +1289,127 @@ function removeRule(row) {
   })
 }
 
+async function openVersions(row) {
+  versionRule.value = row
+  versionItems.value = []
+  versionDiff.value = null
+  versionModal.value = true
+  versionLoading.value = true
+  try {
+    const { data } = await api.get(`/fastpath/rules/${row.id}/versions`)
+    versionItems.value = data.items || []
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    versionLoading.value = false
+  }
+}
+
+function formatDateTime(value) {
+  if (!value) return '—'
+  const d = new Date(value)
+  if (Number.isNaN(d.getTime())) return value
+  const pad = (n) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
+
+function changedByName(row) {
+  if (!row || !row.changed_by) return '—'
+  const member = members.value.find((item) => item.id === row.changed_by)
+  return member ? member.display_name || member.username : `#${row.changed_by}`
+}
+
+function parseNestedJson(value) {
+  if (typeof value === 'string') {
+    try {
+      return JSON.parse(value)
+    } catch {
+      return null
+    }
+  }
+  return value
+}
+
+function previewVersion(row) {
+  const snapshot = row.snapshot || {}
+  const match = parseNestedJson(snapshot.match_json) || {}
+  const phrases = Array.isArray(match.phrases) ? match.phrases : []
+  const actions = parseNestedJson(snapshot.action_json)
+  versionDiff.value = {
+    name: snapshot.name || '',
+    enabled: Boolean(snapshot.enabled),
+    priority: snapshot.priority ?? 100,
+    phrases: Array.isArray(phrases) ? phrases : [],
+    actions,
+    reply_template: snapshot.reply_template || '',
+  }
+}
+
+function rollbackTo(row) {
+  const current = versionRule.value
+  if (!current) return
+  dialog.warning({
+    title: '回滚快捷规则',
+    content: `确认将「${current.name}」回滚到版本 v${row.version}？当前配置会被该版本的快照覆盖，并生成一个新版本。`,
+    positiveText: '回滚',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      rollbacking.value = true
+      try {
+        await api.post(`/fastpath/rules/${current.id}/rollback`, { version: row.version })
+        versionModal.value = false
+        message.success(`已回滚到版本 v${row.version}`)
+        await loadFastPath()
+      } catch (error) {
+        message.error(errorMessage(error))
+      } finally {
+        rollbacking.value = false
+      }
+    },
+  })
+}
+
+const versionColumns = [
+  {
+    title: '版本',
+    key: 'version',
+    width: 80,
+    render: (row) => h(NTag, { size: 'small', type: 'info' }, { default: () => `v${row.version}` }),
+  },
+  {
+    title: '更新人',
+    key: 'changed_by',
+    minWidth: 100,
+    render: (row) => changedByName(row),
+  },
+  {
+    title: '更新时间',
+    key: 'created_at',
+    minWidth: 150,
+    render: (row) => formatDateTime(row.created_at),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 150,
+    render: (row) =>
+      h(NSpace, { size: 4 }, {
+        default: () => [
+          h(
+            NButton,
+            { size: 'tiny', onClick: () => previewVersion(row) },
+            { default: () => '预览' },
+          ),
+          h(
+            NButton,
+            { size: 'tiny', type: 'warning', ghost: true, onClick: () => rollbackTo(row) },
+            { default: () => '回滚' },
+          ),
+        ],
+      }),
+  },
+]
+
 function openAlias(row = null) {
   Object.assign(aliasForm, {
     id: row?.id || null,
@@ -1376,11 +1503,16 @@ const ruleColumns = [
   {
     title: '操作',
     key: 'actions',
-    width: 130,
+    width: 190,
     render: (row) =>
-      h(NSpace, { size: 4 }, {
+      h(NSpace, { size: 4, wrap: true }, {
         default: () => [
           h(NButton, { size: 'tiny', onClick: () => openRule(row) }, { default: () => '编辑' }),
+          h(
+            NButton,
+            { size: 'tiny', onClick: () => openVersions(row) },
+            { default: () => '历史版本' },
+          ),
           h(
             NButton,
             { size: 'tiny', type: 'error', ghost: true, onClick: () => removeRule(row) },
@@ -2714,6 +2846,49 @@ onMounted(loadAll)
         <n-space justify="end">
           <n-button @click="ruleModal = false">取消</n-button>
           <n-button type="primary" @click="saveRule">保存</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <n-modal
+      v-model:show="versionModal"
+      preset="card"
+      style="width: 720px"
+      :title="`历史版本 · ${versionRule?.name || ''}`"
+    >
+      <n-data-table
+        :columns="versionColumns"
+        :data="versionItems"
+        :loading="versionLoading"
+        :bordered="false"
+        :single-line="false"
+        size="small"
+      />
+      <p v-if="!versionLoading && !versionItems.length" class="muted" style="margin: 10px 0 0">
+        暂无历史版本。
+      </p>
+      <template v-if="versionDiff">
+        <n-divider style="margin: 14px 0 10px" />
+        <div class="form-grid">
+          <span class="muted">名称：{{ versionDiff.name }}</span>
+          <span class="muted">优先级：{{ versionDiff.priority }}</span>
+          <span class="muted">
+            状态：
+            <n-tag size="small" :type="versionDiff.enabled ? 'success' : 'default'">
+              {{ versionDiff.enabled ? '启用' : '停用' }}
+            </n-tag>
+          </span>
+        </div>
+        <p style="margin: 6px 0 2px"><b>触发词：</b></p>
+        <p class="mono" style="margin: 0 0 8px">{{ versionDiff.phrases.join('、') || '—' }}</p>
+        <p style="margin: 6px 0 2px"><b>动作：</b></p>
+        <pre class="mono" style="margin: 0 0 8px">{{ JSON.stringify(versionDiff.actions, null, 2) }}</pre>
+        <p style="margin: 6px 0 2px"><b>回复模板：</b></p>
+        <p class="mono" style="margin: 0">{{ versionDiff.reply_template || '—' }}</p>
+      </template>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="versionModal = false">关闭</n-button>
         </n-space>
       </template>
     </n-modal>
