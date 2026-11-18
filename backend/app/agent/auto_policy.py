@@ -1,0 +1,121 @@
+"""自动放行策略服务（auto_policy 启用）。
+
+复用现有 `auto_policy` 表（event_type + action_signature + enabled，精确 SHA1 签名匹配，
+不改表、不加迁移）。作用域限定在 reasoner 主动提案链路：对已通过 guard 的提案，
+若 `event_type` 下所有动作签名都命中启用中的策略，则跳过人工确认直接执行，全程写审计。
+
+安全硬约束（V1.6 §993）：`risk_level == "high"` 的任何动作永不自动放行。
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+
+from app.db.models import AutoPolicy
+from app.safety.guard import GuardResult, action_signature
+from app.services.audit import add_audit
+
+
+class AutoPolicyService:
+    """AutoPolicy 表的 CRUD 与放行判定。"""
+
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        self._session_factory = session_factory
+
+    # ---------- 签名工具 ----------
+
+    def sign(
+        self, *, domain: str, service: str, entity_id: str | None, data: dict[str, Any] | None
+    ) -> str:
+        return action_signature(f"{domain}.{service}", entity_id, dict(data or {}))
+
+    # ---------- CRUD ----------
+
+    async def list(self) -> list[dict[str, Any]]:
+        async with self._session_factory() as session:
+            rows = (
+                await session.scalars(select(AutoPolicy).order_by(AutoPolicy.id.desc()))
+            ).all()
+        return [self._to_dict(row) for row in rows]
+
+    async def add(
+        self,
+        *,
+        event_type: str,
+        domain: str,
+        service: str,
+        entity_id: str | None,
+        data: dict[str, Any] | None,
+        enabled: bool = True,
+    ) -> dict[str, Any]:
+        action_signature = self.sign(
+            domain=domain, service=service, entity_id=entity_id, data=data
+        )
+        row = AutoPolicy(
+            event_type=(event_type or "").strip()[:64],
+            action_signature=action_signature,
+            enabled=enabled,
+        )
+        async with self._session_factory() as session:
+            session.add(row)
+            await session.commit()
+            await session.refresh(row)
+            return self._to_dict(row)
+
+    async def update(self, policy_id: int, *, enabled: bool) -> dict[str, Any] | None:
+        async with self._session_factory() as session:
+            row = await session.get(AutoPolicy, policy_id)
+            if row is None:
+                return None
+            row.enabled = enabled
+            await session.commit()
+            await session.refresh(row)
+            return self._to_dict(row)
+
+    async def remove(self, policy_id: int) -> bool:
+        async with self._session_factory() as session:
+            row = await session.get(AutoPolicy, policy_id)
+            if row is None:
+                return False
+            await session.delete(row)
+            await session.commit()
+            return True
+
+    @staticmethod
+    def _to_dict(row: AutoPolicy) -> dict[str, Any]:
+        return {
+            "id": row.id,
+            "event_type": row.event_type,
+            "action_signature": row.action_signature,
+            "enabled": row.enabled,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+
+    # ---------- 放行判定 ----------
+
+    async def should_auto_allow(self, event_type: str, guard: GuardResult) -> bool:
+        """精确签名判定：guard 全部通过、非高风险、且每个动作签名都命中启用策略才放行。
+
+        返回 True 表示应跳过人工确认直接执行；写不写审计由调用方决定（本方法不写）。
+        """
+        if not guard.passed:
+            return False
+        if guard.risk_level == "high":
+            return False
+        if not guard.signatures:
+            return False
+        async with self._session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(AutoPolicy).where(
+                        AutoPolicy.event_type == event_type,
+                        AutoPolicy.enabled.is_(True),
+                    )
+                )
+            ).all()
+        allowed = {r.action_signature for r in rows}
+        return all(sig in allowed for sig in guard.signatures)

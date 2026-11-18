@@ -15,6 +15,7 @@ from app.agent.context import ContextBuilder
 from app.agent.schema import AgentProposal
 from app.core.logging import scrub_text
 from app.db.models import Member, ReasoningTrace
+from app.services.audit import add_audit
 from app.events.models import ProcessedEvent
 from app.llm.client import LLMClient, LLMResult
 from app.safety.guard import RISK_RANK, ActionGuard
@@ -43,6 +44,8 @@ class Reasoner:
         session_factory: async_sessionmaker[AsyncSession],
         sse=None,
         notifier=None,
+        adapter=None,
+        auto_policy=None,
     ) -> None:
         self._config = config
         self._queue = queue
@@ -53,6 +56,8 @@ class Reasoner:
         self._session_factory = session_factory
         self._sse = sse
         self._notifier = notifier
+        self._adapter = adapter
+        self._auto_policy = auto_policy
         self._task: asyncio.Task | None = None
         self._stop = asyncio.Event()
         self._calls: deque[float] = deque()
@@ -147,6 +152,9 @@ class Reasoner:
             logger.info("reasoner.cooldown", entity_id=event.entity_id)
             return
 
+        if await self._try_auto_allow(event, guard, trace_id, member_id):
+            return
+
         record, outcome = await self._proposals.create(
             entity_id=event.entity_id,
             event_type=event.event_type,
@@ -173,6 +181,76 @@ class Reasoner:
             member = await self._load_member(member_id)
             if member is not None:
                 await self._notifier.notify_proposal(member, record)
+
+    async def _try_auto_allow(
+        self, event: ProcessedEvent, guard, trace_id: str, member_id: int | None
+    ) -> bool:
+        """自动放行链路：guard 全过、非高风险、且 event_type 下所有签名命中启用策略时，
+        跳过人工确认直接执行，全程写审计。返回 True 表示已放行（不再创建提案）。
+        """
+        if self._adapter is None or self._auto_policy is None:
+            return False
+        if not await self._auto_policy.should_auto_allow(event.event_type, guard):
+            self.counters["auto_allow_miss"] += 1
+            return False
+
+        results: list[dict[str, Any]] = []
+        ok = True
+        for action in guard.actions:
+            payload = dict(action.get("data") or {})
+            if action.get("entity_id"):
+                payload["entity_id"] = action["entity_id"]
+            try:
+                output = await self._adapter.call_service(
+                    str(action.get("domain")), str(action.get("service")), payload
+                )
+                results.append({"action": action, "ok": True, "result": output})
+            except Exception as exc:  # noqa: BLE001 - 单条失败即整体失败
+                ok = False
+                results.append({"action": action, "ok": False, "error": str(exc)[:300]})
+                break
+
+        try:
+            async with self._session_factory() as session:
+                add_audit(
+                    session,
+                    member_id=member_id,
+                    action="auto_allow" if ok else "auto_allow.failed",
+                    target=event.entity_id,
+                    detail={
+                        "event_type": event.event_type,
+                        "trace_id": trace_id,
+                        "signatures": guard.signatures,
+                        "actions": guard.actions,
+                        "results": results,
+                    },
+                )
+                await session.commit()
+        except Exception:  # noqa: BLE001 - 审计写失败不影响执行结果
+            logger.exception("reasoner.auto_allow_audit_failed", entity_id=event.entity_id)
+
+        self.counters["auto_allow"] += 1 if ok else 0
+        self.counters["auto_allow_failed"] += 0 if ok else 1
+        await self._publish(
+            "auto_action",
+            {
+                "event_type": event.event_type,
+                "entity_id": event.entity_id,
+                "risk_level": guard.risk_level,
+                "ok": ok,
+                "actions": guard.actions,
+                "results": results,
+                "trace_id": trace_id,
+            },
+        )
+        logger.info(
+            "reasoner.auto_allow",
+            entity_id=event.entity_id,
+            event_type=event.event_type,
+            risk=guard.risk_level,
+            ok=ok,
+        )
+        return True
 
     async def _raise_alert(
         self, event: ProcessedEvent, parsed: AgentProposal, trace_id: str, member_id: int | None

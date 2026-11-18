@@ -85,6 +85,21 @@ const aliasForm = reactive({
   can_control: true,
 })
 
+// 自动策略（auto_policy）：后端只存 event_type + action_signature + enabled。
+// 服务/实体/参数等语义字段仅在后端签名，前端在本次会话内按签名缓存一份用于回显。
+const autoPolicies = ref([])
+const autoPolicyLoading = ref(false)
+const autoPolicyModal = ref(false)
+const autoPolicyMeta = reactive({}) // key: action_signature -> {event_type, domain, service, entity_id, data}
+const autoPolicyForm = reactive({
+  event_type: 'state_changed',
+  domain: '',
+  service: '',
+  entity_id: '',
+  dataText: '',
+  enabled: true,
+})
+
 const LEXICON_LABELS = {
   floorName: '楼层名称',
   areaName: '区域名称',
@@ -956,6 +971,112 @@ function deleteIdentity(row) {
   })
 }
 
+async function loadAutoPolicies() {
+  autoPolicyLoading.value = true
+  try {
+    const { data } = await api.get('/auto-policies')
+    const items = (data.items || []).map((item) => {
+      const meta = autoPolicyMeta[item.action_signature]
+      return {
+        ...item,
+        domain: meta?.domain || '',
+        service: meta?.service || '',
+        entity_id: meta?.entity_id || '',
+        params: meta?.data || {},
+      }
+    })
+    autoPolicies.value = items
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    autoPolicyLoading.value = false
+  }
+}
+
+function openAutoPolicy() {
+  Object.assign(autoPolicyForm, {
+    event_type: 'state_changed',
+    domain: '',
+    service: '',
+    entity_id: '',
+    dataText: '',
+    enabled: true,
+  })
+  autoPolicyModal.value = true
+}
+
+async function saveAutoPolicy() {
+  const domain = autoPolicyForm.domain.trim()
+  const service = autoPolicyForm.service.trim()
+  if (!domain || !service) {
+    message.error('服务(domain)和服务动作(service)不能为空')
+    return
+  }
+  let data = {}
+  if (autoPolicyForm.dataText.trim()) {
+    try {
+      data = JSON.parse(autoPolicyForm.dataText)
+    } catch {
+      message.error('参数必须是合法 JSON 对象')
+      return
+    }
+  }
+  try {
+    const payload = {
+      event_type: autoPolicyForm.event_type.trim() || 'state_changed',
+      domain,
+      service,
+      entity_id: autoPolicyForm.entity_id.trim() || null,
+      data: data && Object.keys(data).length ? data : null,
+      enabled: autoPolicyForm.enabled,
+    }
+    const { data: resp } = await api.post('/auto-policies', payload)
+    // 缓存语义字段以便回显
+    autoPolicyMeta[resp.item.action_signature] = {
+      event_type: payload.event_type,
+      domain,
+      service,
+      entity_id: payload.entity_id,
+      data,
+    }
+    autoPolicyModal.value = false
+    message.success('自动放行策略已新增')
+    await loadAutoPolicies()
+  } catch (error) {
+    message.error(errorMessage(error))
+  }
+}
+
+async function toggleAutoPolicy(row, value) {
+  try {
+    await api.patch(`/auto-policies/${row.id}`, { enabled: value })
+    message.success(value ? '已启用' : '已停用')
+    await loadAutoPolicies()
+  } catch (error) {
+    message.error(errorMessage(error))
+  }
+}
+
+function removeAutoPolicy(row) {
+  const meta = autoPolicyMeta[row.action_signature]
+  const label = meta ? `${meta.domain}.${meta.service} ${meta.entity_id || ''}` : row.action_signature
+  dialog.warning({
+    title: '删除自动放行策略',
+    content: `确认删除「${label}」？删除后该动作将回落到人工确认。`,
+    positiveText: '删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await api.delete(`/auto-policies/${row.id}`)
+        message.success('已删除')
+        await loadAutoPolicies()
+      } catch (error) {
+        message.error(errorMessage(error))
+      }
+    },
+  })
+}
+
 async function loadAll() {
   if (!isAdmin.value) return
   const results = await Promise.allSettled([
@@ -966,6 +1087,7 @@ async function loadAll() {
     loadVoice(),
     loadMembers(),
     loadChannels(),
+    loadAutoPolicies(),
   ])
   for (const result of results) {
     if (result.status === 'rejected') message.error(errorMessage(result.reason))
@@ -1554,6 +1676,46 @@ const aliasColumns = [
           ),
         ],
       }),
+  },
+]
+
+const autoPolicyColumns = [
+  { title: '事件类型', key: 'event_type', width: 130 },
+  { title: '服务', key: 'service', minWidth: 140, render: (row) => row.service || '—' },
+  { title: '实体', key: 'entity_id', minWidth: 160, render: (row) => row.entity_id || '—' },
+  {
+    title: '参数',
+    key: 'params',
+    minWidth: 160,
+    render: (row) => {
+      const keys = Object.keys(row.params || {})
+      if (!keys.length) return '—'
+      return h(NTag, { size: 'small' }, {
+        default: () => keys.map((k) => `${k}=${row.params[k]}`).join(' '),
+      })
+    },
+  },
+  {
+    title: '启用',
+    key: 'enabled',
+    width: 70,
+    render: (row) =>
+      h(NSwitch, {
+        value: row.enabled,
+        size: 'small',
+        'onUpdate:value': (value) => toggleAutoPolicy(row, value),
+      }),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 80,
+    render: (row) =>
+      h(
+        NButton,
+        { size: 'tiny', type: 'error', ghost: true, onClick: () => removeAutoPolicy(row) },
+        { default: () => '删除' },
+      ),
   },
 ]
 
@@ -2332,6 +2494,25 @@ onMounted(loadAll)
           </n-card>
         </n-tab-pane>
 
+        <n-tab-pane name="autopolicy" tab="自动策略">
+          <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
+            自动放行只作用于主动提案链路中已通过安全检查（guard）且非高风险的设备动作。命中启用中的策略时跳过人工确认直接执行；<b>高风险动作永不自动放行</b>，全部写入审计。
+          </n-alert>
+          <n-card size="small" title="自动放行策略">
+            <div style="margin-bottom: 12px">
+              <n-button type="primary" size="small" @click="openAutoPolicy">新增策略</n-button>
+            </div>
+            <n-data-table
+              :columns="autoPolicyColumns"
+              :data="autoPolicies"
+              :loading="autoPolicyLoading"
+              :bordered="false"
+              :single-line="false"
+              size="small"
+            />
+          </n-card>
+        </n-tab-pane>
+
         <n-tab-pane name="voice" tab="语音词库">
           <n-card size="small" title="语音试跑">
             <n-space align="center" :wrap="true">
@@ -2804,6 +2985,52 @@ onMounted(loadAll)
         <n-space justify="end">
           <n-button @click="identityModal = false">取消</n-button>
           <n-button type="primary" :loading="saving" @click="saveIdentity">保存</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <n-modal v-model:show="autoPolicyModal" preset="card" style="width: 560px" title="新增自动放行策略">
+      <n-form>
+        <n-form-item label="事件类型">
+          <n-select
+            v-model:value="autoPolicyForm.event_type"
+            :options="[
+              { label: 'state_changed（状态变化）', value: 'state_changed' },
+              { label: 'active.reasoned（主动推理）', value: 'active.reasoned' },
+            ]"
+          />
+        </n-form-item>
+        <div class="form-grid">
+          <n-form-item label="服务(domain)">
+            <n-input v-model:value="autoPolicyForm.domain" placeholder="例如：light / switch / lock" />
+          </n-form-item>
+          <n-form-item label="服务动作(service)">
+            <n-input v-model:value="autoPolicyForm.service" placeholder="例如：turn_on" />
+          </n-form-item>
+        </div>
+        <n-form-item label="实体 ID（可选）">
+          <n-input v-model:value="autoPolicyForm.entity_id" placeholder="例如：light.living（留空则匹配该服务全部实体）" />
+        </n-form-item>
+        <n-form-item label="参数（可选，JSON 对象）">
+          <n-input
+            v-model:value="autoPolicyForm.dataText"
+            type="textarea"
+            class="mono"
+            :rows="3"
+            placeholder='{"brightness_pct": 50}'
+          />
+        </n-form-item>
+        <n-form-item label="启用">
+          <n-switch v-model:value="autoPolicyForm.enabled" />
+        </n-form-item>
+        <p class="muted" style="margin-bottom: 0">
+          保存后将按服务、实体、参数精确计算 SHA1 签名匹配；参数留空表示不限定参数。事件类型须与真实链路一致，否则不会命中。
+        </p>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="autoPolicyModal = false">取消</n-button>
+          <n-button type="primary" @click="saveAutoPolicy">保存</n-button>
         </n-space>
       </template>
     </n-modal>

@@ -8,12 +8,14 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.auto_policy import AutoPolicyService
 from app.agent.context import ContextBuilder
 from app.agent.proposals import ProposalService
 from app.agent.reasoner import Reasoner
 from app.api.routers import (
     audit,
     auth,
+    auto_policy,
     channels,
     chat,
     config_router,
@@ -73,6 +75,7 @@ async def lifespan(app: FastAPI):
 
     sse_hub = SSEHub()
     guard = ActionGuard(config, SessionFactory)
+    auto_policy_service = AutoPolicyService(SessionFactory)
     proposal_service = ProposalService(
         session_factory=SessionFactory,
         config=config,
@@ -125,6 +128,8 @@ async def lifespan(app: FastAPI):
         session_factory=SessionFactory,
         sse=sse_hub,
         notifier=MultiNotifier(HANotifier(config, adapter), channel_notifier),
+        adapter=adapter,
+        auto_policy=auto_policy_service,
     )
     await reasoner.start()
     await channel_manager.start()
@@ -145,6 +150,7 @@ async def lifespan(app: FastAPI):
     app.state.sse_hub = sse_hub
     app.state.action_guard = guard
     app.state.proposal_service = proposal_service
+    app.state.auto_policy_service = auto_policy_service
     app.state.chat_service = chat_service
     app.state.fast_path = fast_path
     app.state.reasoner = reasoner
@@ -240,6 +246,7 @@ def create_app() -> FastAPI:
     application.include_router(voice.router)
     application.include_router(scenes.router)
     application.include_router(proposals.router)
+    application.include_router(auto_policy.router)
     application.include_router(sse.router)
     application.include_router(stats.router)
 

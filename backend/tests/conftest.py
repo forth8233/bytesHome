@@ -24,6 +24,17 @@ def _clean_database():
 
 
 @pytest.fixture(scope="session")
+def created_schema(_clean_database):
+    """确保 DB 建表：供直连 SessionFactory 的纯服务单测（不希望走 app 启动）使用。"""
+    import asyncio
+
+    from app.db.session import init_db
+
+    asyncio.run(init_db())
+    yield
+
+
+@pytest.fixture(scope="session")
 def client(_clean_database):
     from fastapi.testclient import TestClient
 
