@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-from pathlib import Path
 
 import httpx
 
@@ -17,17 +16,16 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 BASE = "http://127.0.0.1:8000"
-ROOT = Path(__file__).resolve().parent.parent
 
 
 def admin_password() -> str:
     env = os.environ.get("INITIAL_ADMIN_PASSWORD", "")
     if env:
         return env
-    path = ROOT / "backend" / "data" / "initial_admin_password.txt"
-    if path.exists():
-        return path.read_text(encoding="utf-8").strip()
-    raise SystemExit("找不到管理员密码：设置 INITIAL_ADMIN_PASSWORD 或保留初始化密码文件")
+    raise SystemExit(
+        "找不到管理员密码：请通过环境变量 INITIAL_ADMIN_PASSWORD 传入，"
+        "不再从 backend/data/initial_admin_password.txt 读取（工程不落明文密码）"
+    )
 
 
 def show(label: str, value: object) -> None:

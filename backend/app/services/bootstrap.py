@@ -1,5 +1,4 @@
 import secrets
-from pathlib import Path
 
 import structlog
 from sqlalchemy import func, select
@@ -38,19 +37,9 @@ async def _ensure_admin() -> None:
         await session.commit()
 
     if generated:
-        # Written to a file rather than logged: the log redactor masks anything named "password".
-        path = Path("./data/initial_admin_password.txt")
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(password, encoding="utf-8")
-        logger.warning(
-            "bootstrap.admin_created",
-            username=settings.initial_admin_username,
-            credentials_file=str(path.resolve()),
-            note="change this password after first login, then delete the file",
-        )
-    else:
-        logger.warning(
-            "bootstrap.admin_created",
-            username=settings.initial_admin_username,
-            password_source="INITIAL_ADMIN_PASSWORD",
+        # No plaintext anywhere: refusing to mint a throwaway password that would
+        # have to live somewhere (file/log). Require the operator to configure it.
+        raise RuntimeError(
+            "admin account does not exist and INITIAL_ADMIN_PASSWORD is unset: "
+            "set INITIAL_ADMIN_PASSWORD in the environment before first start"
         )

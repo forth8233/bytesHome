@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import httpx
 
@@ -10,10 +11,14 @@ BASE = "http://127.0.0.1:8000"
 
 
 def main() -> int:
+    password = os.environ.get("INITIAL_ADMIN_PASSWORD")
+    if not password:
+        raise SystemExit("未提供管理员密码：请设置环境变量 INITIAL_ADMIN_PASSWORD")
+
     with httpx.Client(base_url=BASE, timeout=30.0) as client:
         login = client.post(
             "/api/auth/login",
-            json={"username": "admin", "password": "66668888"},
+            json={"username": "admin", "password": password},
         )
         login.raise_for_status()
         token = login.json()["access_token"]
