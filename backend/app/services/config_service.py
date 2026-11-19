@@ -55,6 +55,17 @@ DEFAULT_LLM: dict[str, Any] = {
     "max_tokens": 1024,
 }
 
+DEFAULT_EMBEDDING: dict[str, Any] = {
+    "enabled": False,
+    "provider": "minimax",
+    "model": "embo-01",
+    "api_base": "https://api.minimax.cn/v1",
+    "api_key": "",
+    "top_k": 3,
+    "min_score": 0.35,
+    "timeout": 10,
+}
+
 DEFAULT_WHITELIST: dict[str, Any] = {
     "entities": {
         "allow": [
@@ -137,6 +148,10 @@ class ConfigService:
             if key not in self._cache:
                 await self.set(key, value)
                 seeded = True
+        # embedding 配置含 api_key，须加密存储
+        if "llm.embedding" not in self._cache:
+            await self.set("llm.embedding", DEFAULT_EMBEDDING, encrypted=True)
+            seeded = True
         if seeded:
             await self.load()
 
@@ -158,6 +173,13 @@ class ConfigService:
             return {} if which == "fallback" else dict(DEFAULT_LLM)
         merged = dict(DEFAULT_LLM)
         merged.update(value)
+        return merged
+
+    def embedding_settings(self) -> dict[str, Any]:
+        value = self.get("llm.embedding")
+        merged = dict(DEFAULT_EMBEDDING)
+        if isinstance(value, dict):
+            merged.update(value)
         return merged
 
     def ha_settings(self) -> tuple[str, str]:

@@ -168,6 +168,44 @@ const voiceGroupForm = reactive({
   enabled: true,
 })
 
+// ---------- 常识库（RAG） ----------
+// 非结构化自然语言家庭规则的向量常识库：embedding 由 llm.embedding 配置提供，
+// 存储为 SQLite 内嵌向量，主动流与对话慢路径按语义召回。
+const embeddingForm = reactive({
+  enabled: false,
+  provider: 'minimax',
+  model: '',
+  api_base: '',
+  api_key: '',
+  top_k: 3,
+  min_score: 0.35,
+  timeout: 10,
+})
+const embeddingProviders = ref({})
+const embeddingTesting = ref(false)
+
+const ragStatus = ref(null)
+const ragEntries = ref([])
+const ragTotal = ref(0)
+const ragPage = ref(1)
+const ragPageSize = 20
+const ragKeyword = ref('')
+const ragEnabledFilter = ref(null)
+const ragLoading = ref(false)
+const ragTestText = ref('')
+const ragTestResult = ref(null)
+const ragTesting = ref(false)
+const ragModal = ref(false)
+const ragSaving = ref(false)
+const ragForm = reactive({
+  id: null,
+  title: '',
+  content: '',
+  tags: '',
+  member_id: null,
+  enabled: true,
+})
+
 const VOICE_DEVICE_TYPES = {
   light: '灯光',
   AC: '空调',
@@ -1088,6 +1126,8 @@ async function loadAll() {
     loadMembers(),
     loadChannels(),
     loadAutoPolicies(),
+    loadEmbedding(),
+    loadRagEntries(),
   ])
   for (const result of results) {
     if (result.status === 'rejected') message.error(errorMessage(result.reason))
@@ -1160,6 +1200,203 @@ async function testLlm(which) {
     message[data.ok ? 'success' : 'error'](data.message)
   } catch (error) {
     message.error(errorMessage(error))
+  }
+}
+
+// ---------- 常识库（RAG） ----------
+const embeddingProviderOptions = computed(() =>
+  Object.entries(embeddingProviders.value).map(([value, meta]) => ({
+    label: meta.label || value,
+    value,
+  })),
+)
+const ragPagination = computed(() => ({
+  page: ragPage.value,
+  pageSize: ragPageSize,
+  itemCount: ragTotal.value,
+  prefix: ({ itemCount }) => `共 ${itemCount} 条`,
+}))
+
+async function loadEmbedding() {
+  const { data } = await api.get('/config/embedding')
+  embeddingProviders.value = data.providers || {}
+  const settings = data.settings || {}
+  const savedApiKey = settings.api_key
+  Object.assign(embeddingForm, {
+    enabled: Boolean(settings.enabled),
+    provider: settings.provider || 'minimax',
+    model: settings.model || '',
+    api_base: settings.api_base || '',
+    api_key: savedApiKey === '***' ? '' : savedApiKey || '',
+    top_k: settings.top_k ?? 3,
+    min_score: settings.min_score ?? 0.35,
+    timeout: settings.timeout ?? 10,
+  })
+}
+
+async function loadRagEntries() {
+  ragLoading.value = true
+  try {
+    const params = { page: ragPage.value, page_size: ragPageSize }
+    if (ragKeyword.value.trim()) params.keyword = ragKeyword.value.trim()
+    if (ragEnabledFilter.value !== null) params.enabled = ragEnabledFilter.value
+    const { data } = await api.get('/api/rag/entries', { params })
+    ragEntries.value = data.items || []
+    ragTotal.value = data.total || 0
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    ragLoading.value = false
+  }
+}
+
+function searchRagEntries() {
+  ragPage.value = 1
+  loadRagEntries().catch((error) => message.error(errorMessage(error)))
+}
+
+function onRagPageChange(page) {
+  ragPage.value = page
+  loadRagEntries().catch((error) => message.error(errorMessage(error)))
+}
+
+function onEmbeddingProviderChange(value) {
+  const meta = embeddingProviders.value[value]
+  if (meta && meta.default_base_url) {
+    embeddingForm.api_base = meta.default_base_url
+  }
+}
+
+async function saveEmbedding() {
+  saving.value = true
+  try {
+    const payload = {
+      enabled: embeddingForm.enabled,
+      provider: embeddingForm.provider,
+      model: embeddingForm.model,
+      api_base: embeddingForm.api_base || null,
+      api_key: embeddingForm.api_key || null,
+      top_k: Number(embeddingForm.top_k),
+      min_score: Number(embeddingForm.min_score),
+      timeout: Number(embeddingForm.timeout),
+    }
+    await api.post('/config/embedding', payload)
+    message.success('常识库配置已保存')
+    await loadEmbedding()
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    saving.value = false
+  }
+}
+
+async function testEmbedding() {
+  embeddingTesting.value = true
+  try {
+    const payload = {
+      provider: embeddingForm.provider || null,
+      model: embeddingForm.model || null,
+      api_base: embeddingForm.api_base || null,
+      api_key: embeddingForm.api_key || null,
+    }
+    const { data } = await api.post('/config/embedding/test', payload)
+    message[data.ok ? 'success' : 'error'](data.message)
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    embeddingTesting.value = false
+  }
+}
+
+function openRagEntry(row = null) {
+  Object.assign(ragForm, {
+    id: row?.id || null,
+    title: row?.title || '',
+    content: row?.content || '',
+    tags: row?.tags || '',
+    member_id: row?.member_id ?? null,
+    enabled: row?.enabled ?? true,
+  })
+  ragModal.value = true
+}
+
+async function saveRagEntry() {
+  const title = ragForm.title.trim()
+  const content = ragForm.content.trim()
+  if (!title) {
+    message.error('请填写标题')
+    return
+  }
+  if (!content) {
+    message.error('请填写知识内容')
+    return
+  }
+  ragSaving.value = true
+  try {
+    const payload = {
+      title,
+      content,
+      tags: ragForm.tags.trim(),
+      member_id: ragForm.member_id ?? null,
+      enabled: ragForm.enabled,
+    }
+    if (ragForm.id) {
+      const { data } = await api.put(`/api/rag/entries/${ragForm.id}`, payload)
+      if (data.item?.embed_warning) message.warning(data.item.embed_warning)
+    } else {
+      const { data } = await api.post('/api/rag/entries', payload)
+      if (data.item?.embed_warning) message.warning(data.item.embed_warning)
+    }
+    ragModal.value = false
+    message.success('常识条目已保存')
+    await loadRagEntries()
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    ragSaving.value = false
+  }
+}
+
+async function toggleRagEntry(row, enabled) {
+  try {
+    await api.patch(`/api/rag/entries/${row.id}`, { enabled })
+    row.enabled = enabled
+    message.success(enabled ? '已启用' : '已停用')
+  } catch (error) {
+    row.enabled = !enabled
+    message.error(errorMessage(error))
+  }
+}
+
+function removeRagEntry(row) {
+  dialog.warning({
+    title: '删除常识条目',
+    content: `确认删除「${row.title}」？删除后无法恢复。`,
+    positiveText: '删除',
+    negativeText: '取消',
+    onPositiveClick: async () => {
+      try {
+        await api.delete(`/api/rag/entries/${row.id}`)
+        message.success('已删除')
+        await loadRagEntries()
+      } catch (error) {
+        message.error(errorMessage(error))
+      }
+    },
+  })
+}
+
+async function runRagTest() {
+  if (!ragTestText.value.trim()) return
+  ragTesting.value = true
+  try {
+    const { data } = await api.post('/api/rag/test', { text: ragTestText.value.trim() })
+    ragTestResult.value = data
+  } catch (error) {
+    ragTestResult.value = null
+    message.error(errorMessage(error))
+  } finally {
+    ragTesting.value = false
   }
 }
 
@@ -1815,6 +2052,70 @@ const voicePagination = computed(() => ({
   itemCount: voiceTotal.value,
   prefix: ({ itemCount }) => `共 ${itemCount} 条`,
 }))
+
+const ragEntryColumns = [
+  { title: '标题', key: 'title', minWidth: 160 },
+  {
+    title: '标签',
+    key: 'tags',
+    minWidth: 120,
+    render: (row) => (row.tags || '').split(/[,，]/).filter(Boolean).join('、') || '—',
+  },
+  {
+    title: '范围',
+    key: 'scope',
+    width: 90,
+    render: (row) =>
+      h(
+        NTag,
+        { size: 'small', type: row.scope === 'member' ? 'warning' : 'default' },
+        { default: () => (row.scope === 'member' ? '成员' : '全局') },
+      ),
+  },
+  { title: '内容预览', key: 'content', ellipsis: { tooltip: true }, minWidth: 260 },
+  {
+    title: '启用',
+    key: 'enabled',
+    width: 70,
+    render: (row) =>
+      h(NSwitch, {
+        value: row.enabled,
+        size: 'small',
+        'onUpdate:value': (value) => toggleRagEntry(row, value),
+      }),
+  },
+  {
+    title: '更新时间',
+    key: 'updated_at',
+    width: 165,
+    render: (row) => (row.updated_at ? String(row.updated_at).slice(0, 19).replace('T', ' ') : '—'),
+  },
+  {
+    title: '操作',
+    key: 'actions',
+    width: 120,
+    render: (row) =>
+      h(NSpace, { size: 4 }, {
+        default: () => [
+          h(
+            NButton,
+            { size: 'tiny', onClick: () => openRagEntry(row) },
+            { default: () => '编辑' },
+          ),
+          h(
+            NButton,
+            {
+              size: 'tiny',
+              type: 'error',
+              ghost: true,
+              onClick: () => removeRagEntry(row),
+            },
+            { default: () => '删除' },
+          ),
+        ],
+      }),
+  },
+]
 
 const voiceFloorOptions = computed(() =>
   voiceDirectory.value.floors.map((item) => ({ label: item.name, value: item.id })),
@@ -2851,6 +3152,139 @@ onMounted(loadAll)
             </p>
           </n-card>
         </n-tab-pane>
+
+        <n-tab-pane name="rag" tab="常识库(RAG)">
+          <n-card size="small" title="Embedding 设置">
+            <template #header-extra>
+              <n-button type="primary" size="small" :loading="saving" @click="saveEmbedding">
+                保存设置
+              </n-button>
+            </template>
+            <n-form>
+              <div class="form-grid">
+                <n-form-item label="启用">
+                  <n-switch v-model:value="embeddingForm.enabled" />
+                </n-form-item>
+                <n-form-item label="服务商">
+                  <n-select
+                    v-model:value="embeddingForm.provider"
+                    :options="embeddingProviderOptions"
+                    @update:value="onEmbeddingProviderChange"
+                  />
+                </n-form-item>
+              </div>
+              <div class="form-grid">
+                <n-form-item label="模型">
+                  <n-input
+                    v-model:value="embeddingForm.model"
+                    placeholder="embo-01 / nomic-embed-text"
+                  />
+                </n-form-item>
+                <n-form-item label="接口地址 API Base">
+                  <n-input v-model:value="embeddingForm.api_base" />
+                </n-form-item>
+              </div>
+              <div class="form-grid">
+                <n-form-item label="API Key">
+                  <n-input
+                    v-model:value="embeddingForm.api_key"
+                    type="password"
+                    show-password-on="click"
+                    :placeholder="embeddingForm.api_key ? '已保存，留空不修改' : '填语义向量服务密钥'"
+                  />
+                </n-form-item>
+                <n-form-item label="召回数量 Top K">
+                  <n-input-number v-model:value="embeddingForm.top_k" :min="1" :max="10" />
+                </n-form-item>
+              </div>
+              <div class="form-grid">
+                <n-form-item label="相关度阈值 Min Score">
+                  <n-input-number
+                    v-model:value="embeddingForm.min_score"
+                    :min="0"
+                    :max="1"
+                    :step="0.05"
+                  />
+                </n-form-item>
+                <n-form-item label="超时（秒）">
+                  <n-input-number v-model:value="embeddingForm.timeout" :min="1" :max="60" />
+                </n-form-item>
+              </div>
+            </n-form>
+            <n-space align="center" :wrap="true">
+              <n-button size="small" :loading="embeddingTesting" @click="testEmbedding">
+                测试连接
+              </n-button>
+              <span class="muted">
+                默认 MiniMax embo-01，可切换本地 Ollama；测试会发送 1 次 embedding 调用。
+              </span>
+            </n-space>
+            <p class="muted" style="margin-bottom: 0">
+              <template v-if="embeddingForm.enabled">已启用：主动流与对话慢路径会按语义检索常识。</template>
+              <template v-else>未启用：不会产生 embedding 调用，语义召回功能关闭。</template>
+            </p>
+          </n-card>
+
+          <n-card size="small" title="常识条目" style="margin-top: 14px">
+            <n-space align="center" :wrap="true" style="margin-bottom: 12px">
+              <n-input
+                v-model:value="ragKeyword"
+                placeholder="搜索标题 / 内容 / 标签"
+                clearable
+                style="width: 240px"
+                @keydown.enter.exact.prevent="searchRagEntries"
+              />
+              <n-select
+                v-model:value="ragEnabledFilter"
+                :options="[
+                  { label: '全部状态', value: null },
+                  { label: '启用', value: true },
+                  { label: '停用', value: false },
+                ]"
+                placeholder="全部状态"
+                style="width: 130px"
+                @update:value="searchRagEntries"
+              />
+              <n-button size="small" @click="searchRagEntries">搜索</n-button>
+              <n-button type="primary" size="small" @click="openRagEntry()">新增条目</n-button>
+            </n-space>
+            <n-data-table
+              remote
+              :columns="ragEntryColumns"
+              :data="ragEntries"
+              :loading="ragLoading"
+              :pagination="ragPagination"
+              :row-key="(row) => row.id"
+              :bordered="false"
+              :single-line="false"
+              size="small"
+              @update:page="onRagPageChange"
+            />
+            <p class="muted" style="margin-top: 12px; margin-bottom: 0">
+              存非结构化的家庭规则自然语言，比如「冬天洗澡前十分钟开暖气」；按语义召回，不打标签也能命中。
+            </p>
+          </n-card>
+
+          <n-card size="small" title="试跑召回" style="margin-top: 14px">
+            <n-space align="center" :wrap="true">
+              <n-input
+                v-model:value="ragTestText"
+                placeholder="输入一句话，例如：主人在洗澡"
+                style="max-width: 360px"
+                @keydown.enter.exact.prevent="runRagTest"
+              />
+              <n-button type="primary" size="small" :loading="ragTesting" @click="runRagTest">
+                试跑召回
+              </n-button>
+            </n-space>
+            <pre v-if="ragTestResult" class="mono test-result">{{
+              JSON.stringify(ragTestResult, null, 2)
+            }}</pre>
+            <p class="muted" style="margin-bottom: 0">
+              只做语义检索预览，不会执行任何动作；试跑会消耗 embedding 调用。
+            </p>
+          </n-card>
+        </n-tab-pane>
       </n-tabs>
     </div>
 
@@ -3303,6 +3737,43 @@ onMounted(loadAll)
         <n-space justify="end">
           <n-button @click="voiceGroupModal = false">取消</n-button>
           <n-button type="primary" @click="saveVoiceGroup">保存</n-button>
+        </n-space>
+      </template>
+    </n-modal>
+
+    <n-modal v-model:show="ragModal" preset="card" style="width: 600px" title="常识条目">
+      <n-form>
+        <n-form-item label="标题">
+          <n-input v-model:value="ragForm.title" maxlength="128" placeholder="例如：洗澡前开暖气" />
+        </n-form-item>
+        <n-form-item label="范围">
+          <n-select
+            v-model:value="ragForm.member_id"
+            :options="memberOptions"
+            clearable
+            placeholder="全局（所有成员可见）"
+          />
+        </n-form-item>
+        <n-form-item label="标签（逗号分隔）">
+          <n-input v-model:value="ragForm.tags" maxlength="128" placeholder="例如：浴室, 取暖" />
+        </n-form-item>
+        <n-form-item label="内容">
+          <n-input
+            v-model:value="ragForm.content"
+            type="textarea"
+            maxlength="4000"
+            :autosize="{ minRows: 5, maxRows: 12 }"
+            placeholder="用一句话描述这条家庭规则，例如：冬天洗澡前十分钟打开暖气预热，水温不要开太高。"
+          />
+        </n-form-item>
+        <n-form-item label="启用">
+          <n-switch v-model:value="ragForm.enabled" />
+        </n-form-item>
+      </n-form>
+      <template #footer>
+        <n-space justify="end">
+          <n-button @click="ragModal = false">取消</n-button>
+          <n-button type="primary" :loading="ragSaving" @click="saveRagEntry">保存</n-button>
         </n-space>
       </template>
     </n-modal>

@@ -25,6 +25,7 @@ from app.api.routers import (
     members,
     memories,
     proposals,
+    rag,
     scenes,
     sse,
     stats,
@@ -43,8 +44,10 @@ from app.fastpath.engine import FastPathEngine
 from app.fastpath.scheduler import ScheduleRunner
 from app.ha.adapter import HAAdapter
 from app.llm.client import LLMClient
+from app.llm.embeddings import EmbedClient
 from app.notify.notifier import HANotifier, MultiNotifier
 from app.notify.sse import SSEHub
+from app.rag.service import RagService
 from app.safety.guard import ActionGuard
 from app.services.bootstrap import bootstrap
 from app.services.config_service import ConfigService
@@ -83,10 +86,17 @@ async def lifespan(app: FastAPI):
         guard=guard,
         sse=sse_hub,
     )
+    embed_client = EmbedClient(config)
+    rag_service = RagService(
+        session_factory=SessionFactory,
+        config=config,
+        embedder=embed_client,
+    )
     builder = ContextBuilder(
         session_factory=SessionFactory,
         cache=adapter.cache,
         registry=adapter.registry,
+        rag_service=rag_service,
     )
     fast_path = FastPathEngine(
         session_factory=SessionFactory,
@@ -106,6 +116,7 @@ async def lifespan(app: FastAPI):
         client=LLMClient(config),
         sse=sse_hub,
         fast_path=fast_path,
+        rag_service=rag_service,
         timeout_seconds=settings.chat_timeout_seconds,
         slow_path_limit_per_minute=settings.chat_slow_path_limit_per_minute,
     )
@@ -153,6 +164,7 @@ async def lifespan(app: FastAPI):
     app.state.auto_policy_service = auto_policy_service
     app.state.chat_service = chat_service
     app.state.fast_path = fast_path
+    app.state.rag_service = rag_service
     app.state.reasoner = reasoner
     app.state.channel_manager = channel_manager
     app.state.schedule_runner = schedule_runner
@@ -247,6 +259,7 @@ def create_app() -> FastAPI:
     application.include_router(scenes.router)
     application.include_router(proposals.router)
     application.include_router(auto_policy.router)
+    application.include_router(rag.router)
     application.include_router(sse.router)
     application.include_router(stats.router)
 

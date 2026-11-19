@@ -35,6 +35,7 @@ def build_messages(bundle: Any) -> list[dict[str, str]]:
         "device_context": bundle.entities,
         "history_feedback": bundle.feedback,
         "member_preferences": bundle.preferences,
+        "rag_knowledge": bundle.rag,
         "instructions": "根据以上上下文判断是否需要向用户提出建议，并按契约输出 json。",
     }
     return [

@@ -5,9 +5,10 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import AdminUser, ConfigDep, HADep
 from app.ha.adapter import HAAdapter
+from app.llm.embeddings import EMBEDDING_PROVIDERS, EmbedClient
 from app.llm.providers import PROVIDERS, get_provider, probe
 from app.safety.whitelist import WhitelistRules
-from app.services.config_service import DEFAULT_GLOBAL, DEFAULT_LLM
+from app.services.config_service import DEFAULT_EMBEDDING, DEFAULT_GLOBAL, DEFAULT_LLM
 
 router = APIRouter(prefix="/api/config", tags=["config"])
 
@@ -44,6 +45,30 @@ class LLMTestIn(BaseModel):
     model_name: str | None = None
     api_base: str | None = None
     api_key: str | None = None
+
+
+class EmbeddingIn(BaseModel):
+    enabled: bool = False
+    provider: str = "minimax"
+    model: str = ""
+    api_base: str | None = None
+    api_key: str | None = None
+    top_k: int = 3
+    min_score: float = 0.35
+    timeout: int = 10
+
+
+class EmbeddingTestIn(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    api_base: str | None = None
+    api_key: str | None = None
+
+
+def _mask_embedding(config: dict[str, Any]) -> dict[str, Any]:
+    masked = dict(config)
+    masked["api_key"] = "***" if config.get("api_key") else ""
+    return masked
 
 
 def _mask_llm(config: dict[str, Any]) -> dict[str, Any]:
@@ -212,5 +237,63 @@ async def test_llm(payload: LLMTestIn, _: AdminUser, config: ConfigDep) -> dict[
         base_url=payload.api_base or current.get("api_base") or meta["default_base_url"],
         api_key=api_key or "",
         model=payload.model_name or current.get("model_name") or "",
+    )
+    return {"ok": ok, "message": message}
+
+
+@router.get("/embedding")
+async def get_embedding_config(_: AdminUser, config: ConfigDep) -> dict[str, Any]:
+    return {
+        "settings": _mask_embedding(config.embedding_settings()),
+        "providers": {
+            name: {"label": meta["label"], "default_base_url": meta["default_base_url"]}
+            for name, meta in EMBEDDING_PROVIDERS.items()
+        },
+        "defaults": _mask_embedding(DEFAULT_EMBEDDING),
+    }
+
+
+@router.post("/embedding")
+async def update_embedding_config(
+    payload: EmbeddingIn, _: AdminUser, config: ConfigDep
+) -> dict[str, Any]:
+    if payload.provider not in EMBEDDING_PROVIDERS:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"unknown embedding provider: {payload.provider}",
+        )
+    current = config.embedding_settings()
+    api_key = payload.api_key
+    if api_key in (None, "", "***"):
+        api_key = current.get("api_key", "")
+
+    merged = {
+        "enabled": bool(payload.enabled),
+        "provider": payload.provider,
+        "model": payload.model or current.get("model")
+        or EMBEDDING_PROVIDERS[payload.provider].get("default_model", ""),
+        "api_base": payload.api_base
+        or current.get("api_base")
+        or EMBEDDING_PROVIDERS[payload.provider]["default_base_url"],
+        "api_key": api_key,
+        "top_k": min(max(int(payload.top_k), 1), 10),
+        "min_score": min(max(float(payload.min_score), 0.0), 1.0),
+        "timeout": min(max(int(payload.timeout), 1), 60),
+    }
+    await config.set("llm.embedding", merged, encrypted=True)
+    return {"saved": True, "settings": _mask_embedding(merged)}
+
+
+@router.post("/embedding/test")
+async def test_embedding(
+    payload: EmbeddingTestIn, _: AdminUser, config: ConfigDep
+) -> dict[str, Any]:
+    current = config.embedding_settings()
+    client = EmbedClient(config)
+    ok, message = await client.probe(
+        provider=payload.provider or current.get("provider"),
+        model=payload.model or current.get("model") or "",
+        api_base=payload.api_base or current.get("api_base") or "",
+        api_key=payload.api_key or current.get("api_key") or "",
     )
     return {"ok": ok, "message": message}
