@@ -66,6 +66,16 @@ DEFAULT_EMBEDDING: dict[str, Any] = {
     "timeout": 10,
 }
 
+DEFAULT_RAG_AUTO_ACCUMULATION: dict[str, Any] = {
+    "enabled": False,
+    "daily_time": "20:00",
+    "chat_min_confidence": 0.85,
+    "feedback_accumulate_threshold": 3,
+    "proposal_cap": 10,
+    "expire_hours": 24,
+    "confirm_member_id": "",
+}
+
 DEFAULT_WHITELIST: dict[str, Any] = {
     "entities": {
         "allow": [
@@ -152,6 +162,10 @@ class ConfigService:
         if "llm.embedding" not in self._cache:
             await self.set("llm.embedding", DEFAULT_EMBEDDING, encrypted=True)
             seeded = True
+        # 常识积累配置纯 JSON 无密钥，明文存储
+        if "rag.auto_accumulation" not in self._cache:
+            await self.set("rag.auto_accumulation", DEFAULT_RAG_AUTO_ACCUMULATION)
+            seeded = True
         if seeded:
             await self.load()
 
@@ -178,6 +192,13 @@ class ConfigService:
     def embedding_settings(self) -> dict[str, Any]:
         value = self.get("llm.embedding")
         merged = dict(DEFAULT_EMBEDDING)
+        if isinstance(value, dict):
+            merged.update(value)
+        return merged
+
+    def rag_accumulation_settings(self) -> dict[str, Any]:
+        value = self.get("rag.auto_accumulation")
+        merged = dict(DEFAULT_RAG_AUTO_ACCUMULATION)
         if isinstance(value, dict):
             merged.update(value)
         return merged

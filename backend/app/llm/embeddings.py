@@ -43,6 +43,44 @@ EMBEDDING_PROVIDERS: dict[str, dict[str, Any]] = {
 _VEC_CACHE_CAP = 2048  # 超限整体清空，防内存膨胀
 
 
+def _parse_embedding_response(body: Any) -> tuple[bool, list[list[float]] | str]:
+    """解析 /embeddings 响应体，兼容两种契约：
+    - MiniMax 原生：{"vectors": [[...]], "base_resp": {"status_code": 0}}
+      （业务错误也走 HTTP 200，靠 base_resp.status_code + status_msg 判断）；
+    - OpenAI 兼容（Ollama 等）：{"data": [{"embedding": [...]}]}
+    返回 (ok, vectors_list | error_message)。"""
+    if not isinstance(body, dict):
+        return False, "provider returned non-object body"
+    base_resp = body.get("base_resp")
+    if isinstance(base_resp, dict) and base_resp.get("status_code") not in (None, 0, ""):
+        msg = base_resp.get("status_msg") or base_resp.get("status_code")
+        return False, f"provider error: {msg}"
+
+    raw_vectors = body.get("vectors")
+    if isinstance(raw_vectors, list) and raw_vectors:
+        vectors: list[list[float]] = []
+        for vec in raw_vectors:
+            if not isinstance(vec, list) or not vec:
+                continue
+            vectors.append([float(v) for v in vec])
+        if vectors:
+            return True, vectors
+        return False, "provider returned malformed embeddings"
+
+    data = body.get("data")
+    if not isinstance(data, list) or not data:
+        return False, "provider returned empty embeddings"
+    vectors = []
+    for item in data:
+        vec = item.get("embedding") if isinstance(item, dict) else None
+        if not isinstance(vec, list) or not vec:
+            continue
+        vectors.append([float(v) for v in vec])
+    if not vectors:
+        return False, "provider returned malformed embeddings"
+    return True, vectors
+
+
 @dataclass(slots=True)
 class EmbeddingResult:
     ok: bool = False
@@ -219,20 +257,12 @@ class EmbedClient:
         except ValueError:
             result.error = "provider returned non-json body"
             return result
-        data = body.get("data") if isinstance(body, dict) else None
-        if not isinstance(data, list) or not data:
-            result.error = "provider returned empty embeddings"
-            return result
 
-        vectors: list[list[float]] = []
-        for item in data:
-            vec = item.get("embedding") if isinstance(item, dict) else None
-            if not isinstance(vec, list) or not vec:
-                continue
-            vectors.append([float(v) for v in vec])
-        if not vectors:
-            result.error = "provider returned malformed embeddings"
+        parsed = _parse_embedding_response(body)
+        if not parsed[0]:
+            result.error = parsed[1] if isinstance(parsed[1], str) else "provider returned empty embeddings"
             return result
+        vectors: list[list[float]] = parsed[1]
 
         result.ok = True
         result.vectors = vectors

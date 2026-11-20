@@ -108,6 +108,7 @@ class ChatService:
         sse=None,
         fast_path=None,
         rag_service=None,
+        accumulation=None,
         timeout_seconds: float = 120.0,
         slow_path_limit_per_minute: int = 20,
     ) -> None:
@@ -120,6 +121,7 @@ class ChatService:
         self._sse = sse
         self._fast_path = fast_path
         self._rag_service = rag_service
+        self._accumulation = accumulation
         self._timeout_seconds = max(0.01, float(timeout_seconds))
         self._slow_limit = max(0, int(slow_path_limit_per_minute))
         self._slow_calls: dict[int, deque[float]] = {}
@@ -462,10 +464,17 @@ class ChatService:
             await session.commit()
 
         # 自动记忆通道：成功路径尽力抽取可沉淀的长期偏好，失败静默不影响回复
+        # 常识积累候选 sink：record_from_chat 自带 enabled/confidence 门禁与容错
         if route_status not in {"degraded", "timeout", "error", "rate_limited"}:
             try:
                 await extract_and_store_memory(
-                    self._client, self._session_factory, member, user_text
+                    self._client,
+                    self._session_factory,
+                    member,
+                    user_text,
+                    candidate_sink=self._accumulation.record_from_chat
+                    if self._accumulation is not None
+                    else None,
                 )
             except Exception:  # noqa: BLE001 - 记忆抽取绝不允许污染对话
                 logger.exception("chat.memory_extract_schedule_failed")

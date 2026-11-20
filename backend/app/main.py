@@ -47,6 +47,7 @@ from app.llm.client import LLMClient
 from app.llm.embeddings import EmbedClient
 from app.notify.notifier import HANotifier, MultiNotifier
 from app.notify.sse import SSEHub
+from app.rag.accumulate import RagAccumulationService
 from app.rag.service import RagService
 from app.safety.guard import ActionGuard
 from app.services.bootstrap import bootstrap
@@ -129,6 +130,16 @@ async def lifespan(app: FastAPI):
     channel_notifier = ChannelNotifier(
         session_factory=SessionFactory, manager=channel_manager, config=config
     )
+    # 常识积累：构造需在 channel_notifier 之后（notify_fn），chat_service 已构造改为后注入属性
+    accumulation = RagAccumulationService(
+        session_factory=SessionFactory,
+        config=config,
+        proposal_service=proposal_service,
+        rag_service=rag_service,
+        notify_fn=channel_notifier.notify_proposal,
+    )
+    proposal_service.accumulation = accumulation
+    chat_service._accumulation = accumulation
     reasoner = Reasoner(
         config=config,
         queue=bus.subscribe("reasoner"),
@@ -152,6 +163,7 @@ async def lifespan(app: FastAPI):
         channel_notifier=channel_notifier,
     )
     sched_task = asyncio.create_task(schedule_runner.run(), name="scheduled-task-runner")
+    accum_task = asyncio.create_task(accumulation.run_daily(), name="rag-accumulate-daily")
 
     app.state.config_service = config
     app.state.ha_adapter = adapter
@@ -168,6 +180,7 @@ async def lifespan(app: FastAPI):
     app.state.reasoner = reasoner
     app.state.channel_manager = channel_manager
     app.state.schedule_runner = schedule_runner
+    app.state.accumulation_service = accumulation
     logger.info("app.started", auto_create_schema=settings.auto_create_schema)
     try:
         yield
@@ -180,6 +193,11 @@ async def lifespan(app: FastAPI):
         sched_task.cancel()
         try:
             await sched_task
+        except asyncio.CancelledError:
+            pass
+        accum_task.cancel()
+        try:
+            await accum_task
         except asyncio.CancelledError:
             pass
         await channel_manager.stop()

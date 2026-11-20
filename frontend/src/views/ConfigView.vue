@@ -206,6 +206,17 @@ const ragForm = reactive({
   enabled: true,
 })
 
+// 常识库自动积累：对话 + 执行反馈双闭环 → 每日聚合人审提案 → 确认后才入库
+const accumulationForm = reactive({
+  enabled: false,
+  daily_time: '20:00',
+  chat_min_confidence: 0.85,
+  feedback_accumulate_threshold: 3,
+  proposal_cap: 10,
+  expire_hours: 24,
+  confirm_member_id: null,
+})
+
 const VOICE_DEVICE_TYPES = {
   light: '灯光',
   AC: '空调',
@@ -1127,6 +1138,7 @@ async function loadAll() {
     loadChannels(),
     loadAutoPolicies(),
     loadEmbedding(),
+    loadAccumulation(),
     loadRagEntries(),
   ])
   for (const result of results) {
@@ -1305,6 +1317,44 @@ async function testEmbedding() {
     message.error(errorMessage(error))
   } finally {
     embeddingTesting.value = false
+  }
+}
+
+async function loadAccumulation() {
+  const { data } = await api.get('/config/rag-auto-accumulation')
+  const settings = data.settings || {}
+  const defaults = data.defaults || {}
+  Object.assign(accumulationForm, {
+    enabled: Boolean(settings.enabled ?? defaults.enabled),
+    daily_time: settings.daily_time || defaults.daily_time || '20:00',
+    chat_min_confidence: settings.chat_min_confidence ?? defaults.chat_min_confidence ?? 0.85,
+    feedback_accumulate_threshold:
+      settings.feedback_accumulate_threshold ?? defaults.feedback_accumulate_threshold ?? 3,
+    proposal_cap: settings.proposal_cap ?? defaults.proposal_cap ?? 10,
+    expire_hours: settings.expire_hours ?? defaults.expire_hours ?? 24,
+    confirm_member_id: settings.confirm_member_id ? Number(settings.confirm_member_id) : null,
+  })
+}
+
+async function saveAccumulation() {
+  saving.value = true
+  try {
+    const payload = {
+      enabled: accumulationForm.enabled,
+      daily_time: accumulationForm.daily_time || '20:00',
+      chat_min_confidence: Number(accumulationForm.chat_min_confidence),
+      feedback_accumulate_threshold: Number(accumulationForm.feedback_accumulate_threshold),
+      proposal_cap: Number(accumulationForm.proposal_cap),
+      expire_hours: Number(accumulationForm.expire_hours),
+      confirm_member_id: accumulationForm.confirm_member_id ?? '',
+    }
+    await api.post('/config/rag-auto-accumulation', payload)
+    message.success('自动积累配置已保存')
+    await loadAccumulation()
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    saving.value = false
   }
 }
 
@@ -3222,6 +3272,68 @@ onMounted(loadAll)
             <p class="muted" style="margin-bottom: 0">
               <template v-if="embeddingForm.enabled">已启用：主动流与对话慢路径会按语义检索常识。</template>
               <template v-else>未启用：不会产生 embedding 调用，语义召回功能关闭。</template>
+            </p>
+          </n-card>
+
+          <n-card size="small" title="自动积累" style="margin-top: 14px">
+            <template #header-extra>
+              <n-button type="primary" size="small" :loading="saving" @click="saveAccumulation">
+                保存设置
+              </n-button>
+            </template>
+            <n-form>
+              <div class="form-grid">
+                <n-form-item label="启用">
+                  <n-switch v-model:value="accumulationForm.enabled" />
+                </n-form-item>
+                <n-form-item label="每日聚合时间">
+                  <n-time-picker
+                    v-model:formatted-value="accumulationForm.daily_time"
+                    value-format="HH:mm"
+                    format="HH:mm"
+                    style="width: 140px"
+                  />
+                </n-form-item>
+              </div>
+              <div class="form-grid">
+                <n-form-item label="对话最低置信度">
+                  <n-input-number
+                    v-model:value="accumulationForm.chat_min_confidence"
+                    :min="0"
+                    :max="1"
+                    :step="0.05"
+                  />
+                </n-form-item>
+                <n-form-item label="反馈累积阈值">
+                  <n-input-number
+                    v-model:value="accumulationForm.feedback_accumulate_threshold"
+                    :min="1"
+                  />
+                </n-form-item>
+              </div>
+              <div class="form-grid">
+                <n-form-item label="单次提案上限">
+                  <n-input-number v-model:value="accumulationForm.proposal_cap" :min="1" :max="50" />
+                </n-form-item>
+                <n-form-item label="提案有效期（小时）">
+                  <n-input-number v-model:value="accumulationForm.expire_hours" :min="1" :max="168" />
+                </n-form-item>
+              </div>
+              <div class="form-grid">
+                <n-form-item label="确认人">
+                  <n-select
+                    v-model:value="accumulationForm.confirm_member_id"
+                    :options="memberOptions"
+                    placeholder="不指定（不发飞书推送）"
+                    clearable
+                  />
+                </n-form-item>
+              </div>
+            </n-form>
+            <p class="muted" style="margin-bottom: 0">
+              从对话高置信偏好（置信度 ≥ 阈值）与反复被确认的动作中挑选候选，每天到点汇成一条确认提案；
+              只有你在「提案」页或飞书卡片确认后才会写入常识库，确认列表在「提案」页查看。
+              默认关闭，打开后当天到点即生效。
             </p>
           </n-card>
 

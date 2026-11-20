@@ -8,7 +8,12 @@ from app.ha.adapter import HAAdapter
 from app.llm.embeddings import EMBEDDING_PROVIDERS, EmbedClient
 from app.llm.providers import PROVIDERS, get_provider, probe
 from app.safety.whitelist import WhitelistRules
-from app.services.config_service import DEFAULT_EMBEDDING, DEFAULT_GLOBAL, DEFAULT_LLM
+from app.services.config_service import (
+    DEFAULT_EMBEDDING,
+    DEFAULT_GLOBAL,
+    DEFAULT_LLM,
+    DEFAULT_RAG_AUTO_ACCUMULATION,
+)
 
 router = APIRouter(prefix="/api/config", tags=["config"])
 
@@ -63,6 +68,16 @@ class EmbeddingTestIn(BaseModel):
     model: str | None = None
     api_base: str | None = None
     api_key: str | None = None
+
+
+class RagAutoAccumulationIn(BaseModel):
+    enabled: bool = False
+    daily_time: str = "20:00"
+    chat_min_confidence: float = 0.85
+    feedback_accumulate_threshold: int = 3
+    proposal_cap: int = 10
+    expire_hours: int = 24
+    confirm_member_id: str | int | None = ""
 
 
 def _mask_embedding(config: dict[str, Any]) -> dict[str, Any]:
@@ -297,3 +312,48 @@ async def test_embedding(
         api_key=payload.api_key or current.get("api_key") or "",
     )
     return {"ok": ok, "message": message}
+
+
+@router.get("/rag-auto-accumulation")
+async def get_rag_accumulation_config(_: AdminUser, config: ConfigDep) -> dict[str, Any]:
+    settings = config.rag_accumulation_settings()
+    confirm_member_id = str(settings.get("confirm_member_id") or "")
+    return {
+        "settings": settings | {"confirm_member_id": confirm_member_id},
+        "defaults": dict(DEFAULT_RAG_AUTO_ACCUMULATION),
+    }
+
+
+@router.post("/rag-auto-accumulation")
+async def update_rag_accumulation_config(
+    payload: RagAutoAccumulationIn, _: AdminUser, config: ConfigDep
+) -> dict[str, Any]:
+    try:
+        hh, mm = str(payload.daily_time).strip().split(":")
+        hour, minute = int(hh), int(mm)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "daily_time must be HH:MM"
+        ) from exc
+
+    confirm_member_id = payload.confirm_member_id
+    if confirm_member_id is None:
+        confirm_member_id = ""
+    try:
+        confirm_id = int(confirm_member_id) if str(confirm_member_id) else ""
+    except (ValueError, TypeError):
+        confirm_id = ""
+
+    merged = {
+        "enabled": bool(payload.enabled),
+        "daily_time": f"{hour:02d}:{minute:02d}",
+        "chat_min_confidence": min(max(float(payload.chat_min_confidence), 0.0), 1.0),
+        "feedback_accumulate_threshold": max(int(payload.feedback_accumulate_threshold), 1),
+        "proposal_cap": min(max(int(payload.proposal_cap), 1), 50),
+        "expire_hours": min(max(int(payload.expire_hours), 1), 168),
+        "confirm_member_id": confirm_id,
+    }
+    await config.set("rag.auto_accumulation", merged)
+    return {"saved": True, "settings": merged}

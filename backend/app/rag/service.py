@@ -71,8 +71,12 @@ class RagService:
         tags: str = "",
         member_id: int | None = None,
         enabled: bool = True,
+        source: str = "manual",
     ) -> dict[str, Any]:
-        """按 (member_id, title) 查重后 insert/update；计算 db 侧 embedding（失败保留空向量，条目可存但不被召回）。"""
+        """按 (member_id, title) 查重后 insert/update；计算 db 侧 embedding（失败保留空向量，条目可存但不被召回）。
+
+        source 仅入库来源标注：新建行用传入 source（手动入口恒 manual），更新行保留原 source。
+        """
         async with self._session_factory() as session:
             # SQLite 中 NULL 不参与 UQ：(member_id,title) 由服务层应用层查重兜底
             if member_id is None:
@@ -93,10 +97,13 @@ class RagService:
                     tags=tags,
                     member_id=member_id,
                     enabled=enabled,
-                    source="manual",
+                    source=source,
                 )
                 session.add(row)
                 await session.flush()
+            elif source != "manual":
+                # 服务层（如自动积累）更新时保留入库来源标注，手动入口更新不覆盖 source
+                row.source = source
 
             embed_warning = ""
             if created or row.content != content:

@@ -9,8 +9,14 @@ from typing import Any
 import structlog
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from typing import TYPE_CHECKING
 
 from app.db.models import Proposal, UserFeedback
+
+if TYPE_CHECKING:  # pragma: no cover - 仅类型标注，避免运行时循环导入
+    from app.rag.accumulate import RagAccumulationService
+
+RAG_ACCUMULATION_SOURCE = "rag_accumulation"
 
 logger = structlog.get_logger(__name__)
 
@@ -98,12 +104,14 @@ class ProposalService:
         adapter=None,
         guard=None,
         sse=None,
+        accumulation: "RagAccumulationService | None" = None,
     ) -> None:
         self._session_factory = session_factory
         self._config = config
         self._adapter = adapter
         self._guard = guard
         self._sse = sse
+        self.accumulation = accumulation
         self.counters: dict[str, int] = {}
 
     # ---------- 查询 ----------
@@ -170,6 +178,7 @@ class ProposalService:
         member_id: int | None,
         source: str = "proposal",
         event_log_id: int | None = None,
+        expire_at: datetime | None = None,
     ) -> tuple[dict[str, Any] | None, str]:
         settings = self._config.global_settings()
         now = _utcnow()
@@ -209,7 +218,7 @@ class ProposalService:
                 actions_json=json.dumps(actions, ensure_ascii=False),
                 status="pending",
                 member_id=member_id,
-                expire_at=now + timedelta(seconds=timeout_seconds),
+                expire_at=expire_at or (now + timedelta(seconds=timeout_seconds)),
                 created_at=now,
                 updated_at=now,
             )
@@ -261,6 +270,34 @@ class ProposalService:
             event_type = "proposal"
             trace_suggestion = proposal.suggestion
 
+        # 常识积累提案只入库不执行设备动作：guard 复核前旁路
+        if proposal.source == RAG_ACCUMULATION_SOURCE:
+            if self.accumulation is None:
+                await self._fail(proposal_id, "rag accumulation service is not available")
+                raise ProposalError(503, "rag accumulation service is not available")
+            await self.accumulation.apply_approved(proposal)
+            await self._cas(
+                None,
+                proposal_id,
+                "approved",
+                "executed",
+                executed_at=_utcnow(),
+                execution_result=json.dumps(
+                    {"applied": True, "kind": "rag_accumulation"}, ensure_ascii=False
+                ),
+            )
+            updated = await self.get(proposal_id)
+            self._count("executed")
+            await self._publish("proposal.updated", updated)
+            logger.info(
+                "proposal.executed",
+                proposal_id=proposal_id,
+                status="executed",
+                suggestion=trace_suggestion,
+                source=RAG_ACCUMULATION_SOURCE,
+            )
+            return updated
+
         if self._guard is None or self._adapter is None:
             await self._fail(proposal_id, "execution is not available")
             raise ProposalError(503, "execution is not available")
@@ -306,6 +343,12 @@ class ProposalService:
                 event_type,
                 "approved" if ok else "failed",
             )
+            # 常识积累反馈通道：动作被用户确认达阈值时沉淀候选（失败静默）
+            if ok and self.accumulation is not None:
+                try:
+                    await self.accumulation.maybe_feedback_candidate(proposal_id, member)
+                except Exception:  # noqa: BLE001 - 候选写入失败不影响审批结果
+                    logger.exception("proposal.accumulation.feedback_candidate_failed")
         updated = await self.get(proposal_id)
         self._count(final_status)
         await self._publish("proposal.updated", updated)
@@ -333,7 +376,12 @@ class ProposalService:
                 operated_at=now,
             ):
                 raise ProposalError(409, "proposal was already handled")
-        if member is not None:
+
+        # 常识积累提案驳回：候选置 dismissed，阻止重复提议；无设备动作故不写反馈记忆
+        if proposal.source == RAG_ACCUMULATION_SOURCE:
+            if self.accumulation is not None:
+                await self.accumulation.apply_rejected(proposal)
+        elif member is not None:
             await self.record_feedback(member.id, signatures, "proposal", "rejected")
         updated = await self.get(proposal_id)
         self._count("rejected")

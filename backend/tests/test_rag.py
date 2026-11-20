@@ -20,7 +20,7 @@ from app.db.models import Member, RagKnowledge
 from app.db.session import SessionFactory
 from app.events.models import ProcessedEvent
 from app.ha.registry import RegistryCache
-from app.llm.embeddings import EmbedClient, EmbeddingResult
+from app.llm.embeddings import EmbedClient, EmbeddingResult, _parse_embedding_response
 from app.rag.service import RagService
 from app.rag.vectors import cos_sim, pack_vec, unpack_vec
 from app.services.config_service import ConfigService, DEFAULT_EMBEDDING
@@ -231,6 +231,35 @@ async def test_vector_roundtrip_and_cos_sim() -> None:
     assert cos_sim(vec, vec) == pytest.approx(1.0)
     assert cos_sim([1.0, 0.0], [0.0, 1.0]) == pytest.approx(0.0)
     assert cos_sim([1.0, 2.0], [1.0, 2.0, 3.0]) == float("-inf")
+
+
+# ---------- 响应契约解析（MiniMax 原生 vectors / OpenAI data.embedding） ----------
+
+
+def test_parse_minimax_native_vectors() -> None:
+    ok, out = _parse_embedding_response(
+        {"vectors": [[0.1, 0.2], [0.3, 0.4]], "total_tokens": 1, "base_resp": {"status_code": 0}}
+    )
+    assert ok and out == [[0.1, 0.2], [0.3, 0.4]]
+
+
+def test_parse_openai_compat_data_embedding() -> None:
+    ok, out = _parse_embedding_response({"data": [{"embedding": [0.5, 0.6]}]})
+    assert ok and out == [[0.5, 0.6]]
+
+
+def test_parse_minimax_business_error_200() -> None:
+    ok, err = _parse_embedding_response(
+        {"base_resp": {"status_code": 1004, "status_msg": "invalid api key"}}
+    )
+    assert not ok and isinstance(err, str) and "invalid api key" in err
+
+
+def test_parse_empty_shapes_fail() -> None:
+    for body in ({}, {"data": []}, {"vectors": []}, "junk", {"data": [{}, None]}):
+        ok, out = _parse_embedding_response(body)
+        assert not ok
+        assert isinstance(out, str)
 
 
 # ---------- 双流注入：ContextBuilder（主动流）+ chat.prompt（对话流） ----------
