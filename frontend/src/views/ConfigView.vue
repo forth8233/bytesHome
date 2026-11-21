@@ -1252,7 +1252,7 @@ async function loadRagEntries() {
     const params = { page: ragPage.value, page_size: ragPageSize }
     if (ragKeyword.value.trim()) params.keyword = ragKeyword.value.trim()
     if (ragEnabledFilter.value !== null) params.enabled = ragEnabledFilter.value
-    const { data } = await api.get('/api/rag/entries', { params })
+    const { data } = await api.get('/rag/entries', { params })
     ragEntries.value = data.items || []
     ragTotal.value = data.total || 0
   } catch (error) {
@@ -1391,10 +1391,10 @@ async function saveRagEntry() {
       enabled: ragForm.enabled,
     }
     if (ragForm.id) {
-      const { data } = await api.put(`/api/rag/entries/${ragForm.id}`, payload)
+      const { data } = await api.put(`/rag/entries/${ragForm.id}`, payload)
       if (data.item?.embed_warning) message.warning(data.item.embed_warning)
     } else {
-      const { data } = await api.post('/api/rag/entries', payload)
+      const { data } = await api.post('/rag/entries', payload)
       if (data.item?.embed_warning) message.warning(data.item.embed_warning)
     }
     ragModal.value = false
@@ -1409,7 +1409,7 @@ async function saveRagEntry() {
 
 async function toggleRagEntry(row, enabled) {
   try {
-    await api.patch(`/api/rag/entries/${row.id}`, { enabled })
+    await api.patch(`/rag/entries/${row.id}`, { enabled })
     row.enabled = enabled
     message.success(enabled ? '已启用' : '已停用')
   } catch (error) {
@@ -1426,7 +1426,7 @@ function removeRagEntry(row) {
     negativeText: '取消',
     onPositiveClick: async () => {
       try {
-        await api.delete(`/api/rag/entries/${row.id}`)
+        await api.delete(`/rag/entries/${row.id}`)
         message.success('已删除')
         await loadRagEntries()
       } catch (error) {
@@ -1440,7 +1440,7 @@ async function runRagTest() {
   if (!ragTestText.value.trim()) return
   ragTesting.value = true
   try {
-    const { data } = await api.post('/api/rag/test', { text: ragTestText.value.trim() })
+    const { data } = await api.post('/rag/test', { text: ragTestText.value.trim() })
     ragTestResult.value = data
   } catch (error) {
     ragTestResult.value = null
