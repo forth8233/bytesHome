@@ -258,8 +258,10 @@ async def test_llm(payload: LLMTestIn, _: AdminUser, config: ConfigDep) -> dict[
 
 @router.get("/embedding")
 async def get_embedding_config(_: AdminUser, config: ConfigDep) -> dict[str, Any]:
+    settings = config.embedding_settings()
     return {
-        "settings": _mask_embedding(config.embedding_settings()),
+        "settings": _mask_embedding(settings),
+        "shared": bool(settings.get("shared")),
         "providers": {
             name: {"label": meta["label"], "default_base_url": meta["default_base_url"]}
             for name, meta in EMBEDDING_PROVIDERS.items()
@@ -279,24 +281,29 @@ async def update_embedding_config(
         )
     current = config.embedding_settings()
     api_key = payload.api_key
-    if api_key in (None, "", "***"):
-        api_key = current.get("api_key", "")
+    if api_key == "***":
+        # "***" = 前端看到被掩码的值原样回传。区分：
+        # - 非 minimax（如 ollama）：本就不存 key → 空；
+        # - 正共用主 LLM：继承的 key 绝不能落盘成显式配置（否则切断共用）→ 空，保持继承；
+        # - 其余（独立显式配置）：保持既有 key。
+        shared_now = bool(current.get("shared"))
+        api_key = "" if (payload.provider != "minimax" or shared_now) else current.get("api_key", "")
 
     merged = {
         "enabled": bool(payload.enabled),
         "provider": payload.provider,
         "model": payload.model or current.get("model")
         or EMBEDDING_PROVIDERS[payload.provider].get("default_model", ""),
-        "api_base": payload.api_base
-        or current.get("api_base")
-        or EMBEDDING_PROVIDERS[payload.provider]["default_base_url"],
+        # 空 base/key 存空而非沿用旧值：读取期由 embedding_settings() 按"同 provider"回退主 LLM，
+        # 用户只配 LLM 即可共用；显式填值则被持久化为专用配置。
+        "api_base": (payload.api_base or "").strip(),
         "api_key": api_key,
         "top_k": min(max(int(payload.top_k), 1), 10),
         "min_score": min(max(float(payload.min_score), 0.0), 1.0),
         "timeout": min(max(int(payload.timeout), 1), 60),
     }
     await config.set("llm.embedding", merged, encrypted=True)
-    return {"saved": True, "settings": _mask_embedding(merged)}
+    return {"saved": True, "shared": bool(config.embedding_settings().get("shared")), "settings": _mask_embedding(merged)}
 
 
 @router.post("/embedding/test")

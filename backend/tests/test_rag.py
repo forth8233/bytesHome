@@ -20,10 +20,15 @@ from app.db.models import Member, RagKnowledge
 from app.db.session import SessionFactory
 from app.events.models import ProcessedEvent
 from app.ha.registry import RegistryCache
-from app.llm.embeddings import EmbedClient, EmbeddingResult, _parse_embedding_response
+from app.llm.embeddings import (
+    EMBEDDING_PROVIDERS,
+    EmbedClient,
+    EmbeddingResult,
+    _parse_embedding_response,
+)
 from app.rag.service import RagService
 from app.rag.vectors import cos_sim, pack_vec, unpack_vec
-from app.services.config_service import ConfigService, DEFAULT_EMBEDDING
+from app.services.config_service import ConfigService, DEFAULT_EMBEDDING, DEFAULT_LLM
 
 # 与 ContextBuilder._rag_query 对默认 _event() 的输出完全一致
 QUERY = "客厅灯 light state_changed old=off new=on"
@@ -419,6 +424,76 @@ def test_api_validation_errors(client, auth_headers) -> None:
     eid = ok.json()["item"]["id"]
     r = client.patch(f"{API}/entries/{eid}", headers=auth_headers, json={"enabled": "yes"})
     assert r.status_code == 422
+
+
+async def test_embedding_shared_inherits_primary(client, auth_headers) -> None:
+    """共用 LLM 读取期继承：embedding 与主 LLM 同 provider 且本端 base/key 留空时，
+    embedding_settings() 落回主 LLM 取值并置 shared=True；异 provider 或显式填值则不共用。
+
+    注意：改动了 llm.primary，必须 finally 还原，否则泄漏到后续用例
+    （autouse _clean_rag 只复位 llm.embedding）。统一走 app.state 的 config，
+    使 service 层与 API 层缓存一致。
+    """
+    from app.main import app
+
+    config = app.state.config_service
+    primary_orig = dict(config.llm_settings("primary"))
+    try:
+        await config.set(
+            "llm.primary",
+            primary_orig
+            | {
+                "provider": "minimax",
+                "model_name": "MiniMax-M3.1-Flash",
+                "api_base": "https://api.minimax.cn/v1",
+                "api_key": "sk-primary",
+            },
+            encrypted=True,
+        )
+
+        # 同 provider + base/key 留空 → 继承并标记 shared
+        await config.set(
+            "llm.embedding",
+            dict(DEFAULT_EMBEDDING)
+            | {"provider": "minimax", "api_base": "", "api_key": ""},
+            encrypted=True,
+        )
+        shared = config.embedding_settings()
+        assert shared["shared"] is True
+        assert shared["api_base"] == "https://api.minimax.cn/v1"
+        assert shared["api_key"] == "sk-primary"
+        r = client.get("/api/config/embedding", headers=auth_headers)
+        assert r.status_code == 200, r.text
+        assert r.json()["shared"] is True
+        assert r.json()["settings"]["api_base"] == "https://api.minimax.cn/v1"
+        assert r.json()["settings"]["api_key"] == "***"  # 共享主 key 也走掩码
+
+        # 显式填了自己的值 → 覆盖共享
+        await config.set(
+            "llm.embedding",
+            dict(DEFAULT_EMBEDDING)
+            | {"provider": "minimax", "api_base": "https://explicit.dev/v1", "api_key": "sk-own"},
+            encrypted=True,
+        )
+        own = config.embedding_settings()
+        assert own["shared"] is False
+        assert own["api_base"] == "https://explicit.dev/v1"
+        assert own["api_key"] == "sk-own"
+
+        # 异 provider（ollama）→ 不继承主 LLM
+        await config.set(
+            "llm.embedding",
+            dict(DEFAULT_EMBEDDING) | {"provider": "ollama", "api_base": "", "api_key": ""},
+            encrypted=True,
+        )
+        other = config.embedding_settings()
+        assert other["shared"] is False
+        assert other["api_base"] == EMBEDDING_PROVIDERS["ollama"]["default_base_url"]
+        assert other["api_key"] == ""
+
+    finally:
+        # 即使断言失败也要还原 llm.primary，不让状态泄漏到后续用例
+        await config.set("llm.primary", primary_orig, encrypted=True)
 
 
 def test_api_embedding_config_mask(client, auth_headers) -> None:

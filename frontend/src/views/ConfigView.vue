@@ -183,6 +183,7 @@ const embeddingForm = reactive({
 })
 const embeddingProviders = ref({})
 const embeddingTesting = ref(false)
+const embeddingShared = ref(false)
 
 const ragStatus = ref(null)
 const ragEntries = ref([])
@@ -1233,6 +1234,7 @@ async function loadEmbedding() {
   const { data } = await api.get('/config/embedding')
   embeddingProviders.value = data.providers || {}
   const settings = data.settings || {}
+  embeddingShared.value = Boolean(data.shared)
   const savedApiKey = settings.api_key
   Object.assign(embeddingForm, {
     enabled: Boolean(settings.enabled),
@@ -1273,10 +1275,29 @@ function onRagPageChange(page) {
 }
 
 function onEmbeddingProviderChange(value) {
+  if (value === (llm.provider || 'minimax')) {
+    // 与主 LLM 同服务商：保持共用，base/key 交后端按 provider 匹配继承
+    embeddingShared.value = true
+    embeddingForm.api_base = ''
+    embeddingForm.api_key = ''
+    return
+  }
+  // 切换到不同服务商即放弃共用：清空 base/key，用新提供方默认值
+  embeddingShared.value = false
+  embeddingForm.api_base = ''
+  embeddingForm.api_key = ''
   const meta = embeddingProviders.value[value]
   if (meta && meta.default_base_url) {
     embeddingForm.api_base = meta.default_base_url
   }
+}
+
+function embeddingSwitchToShared() {
+  // 回到共用主 LLM：服务商对齐主 LLM，base/key 置空交给后端按 provider 匹配继承
+  embeddingForm.provider = llm.provider || 'minimax'
+  embeddingForm.api_base = ''
+  embeddingForm.api_key = ''
+  embeddingShared.value = true
 }
 
 async function saveEmbedding() {
@@ -1286,14 +1307,16 @@ async function saveEmbedding() {
       enabled: embeddingForm.enabled,
       provider: embeddingForm.provider,
       model: embeddingForm.model,
-      api_base: embeddingForm.api_base || null,
-      api_key: embeddingForm.api_key || null,
+      // 共用量（provider 与主 LLM 一致）不提交 base/key：后端按空值走共用逻辑
+      api_base: embeddingShared.value ? null : embeddingForm.api_base || null,
+      api_key: embeddingShared.value ? null : embeddingForm.api_key || null,
       top_k: Number(embeddingForm.top_k),
       min_score: Number(embeddingForm.min_score),
       timeout: Number(embeddingForm.timeout),
     }
-    await api.post('/config/embedding', payload)
+    const { data } = await api.post('/config/embedding', payload)
     message.success('常识库配置已保存')
+    embeddingShared.value = Boolean(data.shared)
     await loadEmbedding()
   } catch (error) {
     message.error(errorMessage(error))
@@ -3230,16 +3253,21 @@ onMounted(loadAll)
                     placeholder="embo-01 / nomic-embed-text"
                   />
                 </n-form-item>
-                <n-form-item label="接口地址 API Base">
-                  <n-input v-model:value="embeddingForm.api_base" />
+                <n-form-item :label="embeddingShared ? '接口地址（共用 LLM）' : '接口地址 API Base'">
+                  <n-input
+                    v-model:value="embeddingForm.api_base"
+                    :disabled="embeddingShared"
+                    :placeholder="embeddingShared ? '与主 LLM 一致（已共用）' : '例：https://api.minimax.cn/v1'"
+                  />
                 </n-form-item>
               </div>
               <div class="form-grid">
-                <n-form-item label="API Key">
+                <n-form-item :label="embeddingShared ? 'API Key（共用 LLM）' : 'API Key'">
                   <n-input
                     v-model:value="embeddingForm.api_key"
                     type="password"
                     show-password-on="click"
+                    :disabled="embeddingShared"
                     :placeholder="embeddingForm.api_key ? '已保存，留空不修改' : '填语义向量服务密钥'"
                   />
                 </n-form-item>
@@ -3262,13 +3290,30 @@ onMounted(loadAll)
               </div>
             </n-form>
             <n-space align="center" :wrap="true">
-              <n-button size="small" :loading="embeddingTesting" @click="testEmbedding">
+              <n-button
+                size="small"
+                :loading="embeddingTesting"
+                :disabled="embeddingShared"
+                @click="testEmbedding"
+              >
                 测试连接
+              </n-button>
+              <n-button size="small" type="primary" tertiary @click="embeddingSwitchToShared">
+                切回共用 LLM
               </n-button>
               <span class="muted">
                 默认 MiniMax embo-01，可切换本地 Ollama；测试会发送 1 次 embedding 调用。
               </span>
             </n-space>
+            <n-alert
+              v-if="embeddingShared"
+              type="success"
+              :bordered="false"
+              style="margin: 10px 0 8px"
+            >
+              当前服务商与主 LLM 一致，接口地址与密钥自动共用主 LLM 的配置；改主 LLM 即自动联动。
+              如需单独使用不同的向量服务，请点击「切回共用 LLM」按钮并填写自己的地址与密钥。
+            </n-alert>
             <p class="muted" style="margin-bottom: 0">
               <template v-if="embeddingForm.enabled">已启用：主动流与对话慢路径会按语义检索常识。</template>
               <template v-else>未启用：不会产生 embedding 调用，语义召回功能关闭。</template>
