@@ -467,6 +467,31 @@ async def test_embedding_shared_inherits_primary(client, auth_headers) -> None:
         assert r.json()["shared"] is True
         assert r.json()["settings"]["api_base"] == "https://api.minimax.cn/v1"
         assert r.json()["settings"]["api_key"] == "***"  # 共享主 key 也走掩码
+        # 共用态下服务商/模型跟随主 LLM：provider = 主 LLM 服务商，model = 该服务商默认向量模型
+        assert shared["provider"] == "minimax"
+        assert shared["model"] == EMBEDDING_PROVIDERS["minimax"]["default_model"]
+
+        # 显式共用（provider="" 空标记）→ 完全跟随主 LLM，即便显式留了 base/key 也会被覆盖
+        await config.set(
+            "llm.embedding",
+            dict(DEFAULT_EMBEDDING)
+            | {
+                "provider": "",
+                "model": "",
+                "api_base": "https://explicit.dev/v1",
+                "api_key": "sk-stale",
+            },
+            encrypted=True,
+        )
+        marked = config.embedding_settings()
+        assert marked["shared"] is True
+        assert marked["provider"] == "minimax"
+        assert marked["model"] == EMBEDDING_PROVIDERS["minimax"]["default_model"]
+        assert marked["api_base"] == "https://api.minimax.cn/v1"
+        assert marked["api_key"] == "sk-primary"
+        r = client.get("/api/config/embedding", headers=auth_headers)
+        assert r.json()["shared"] is True
+        assert r.json()["settings"]["provider"] == "minimax"
 
         # 显式填了自己的值 → 覆盖共享
         await config.set(
@@ -514,6 +539,64 @@ def test_api_embedding_config_mask(client, auth_headers) -> None:
     assert r.json()["settings"]["api_key"] == "***"
     r = client.get("/api/config/embedding", headers=auth_headers)
     assert r.json()["settings"]["api_key"] == "***"
+
+
+async def test_api_embedding_post_shared_marker(client, auth_headers) -> None:
+    """POST /embedding 带 shared=true → 存 provider=""/model="" 空标记，
+    读取期完全跟随主 LLM（服务商/模型/地址/密钥都继承），实现「只配 LLM 就行」。
+    """
+    from app.main import app
+
+    config = app.state.config_service
+    primary_orig = dict(config.llm_settings("primary"))
+    try:
+        await config.set(
+            "llm.primary",
+            primary_orig
+            | {
+                "provider": "minimax",
+                "model_name": "MiniMax-M3.1-Flash",
+                "api_base": "https://api.minimax.cn/v1",
+                "api_key": "sk-primary",
+            },
+            encrypted=True,
+        )
+        r = client.post(
+            "/api/config/embedding",
+            headers=auth_headers,
+            json={
+                "enabled": True,
+                "provider": "minimax",
+                "shared": True,
+                "model": "embo-01",
+                "api_base": "https://stale.dev/v1",
+                "api_key": "sk-stale",
+            },
+        )
+        assert r.status_code == 200, r.text
+        body = r.json()
+        assert body["shared"] is True
+        # 响应 settings 是掩码后的落盘值：provider/model 已置空，key 因留空继承主 key → ""
+        assert body["settings"]["provider"] == ""
+        assert body["settings"]["model"] == ""
+        assert body["settings"]["api_key"] == ""
+
+        config2 = app.state.config_service
+        settings = config2.embedding_settings()
+        assert settings["shared"] is True
+        assert settings["provider"] == "minimax"
+        assert settings["model"] == EMBEDDING_PROVIDERS["minimax"]["default_model"]
+        assert settings["api_base"] == "https://api.minimax.cn/v1"
+        assert settings["api_key"] == "sk-primary"
+
+        # GET 也是共用态
+        g = client.get("/api/config/embedding", headers=auth_headers)
+        assert g.status_code == 200, g.text
+        assert g.json()["shared"] is True
+        assert g.json()["settings"]["provider"] == "minimax"
+        assert g.json()["settings"]["api_key"] == "***"
+    finally:
+        await config.set("llm.primary", primary_orig, encrypted=True)
 
 
 def test_api_probe_uses_monkeypatched_embed(client, auth_headers) -> None:

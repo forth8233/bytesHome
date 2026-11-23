@@ -194,31 +194,50 @@ class ConfigService:
         merged = dict(DEFAULT_EMBEDDING)
         if isinstance(value, dict):
             merged.update(value)
-        # 共用主 LLM：同服务商且本端 api_base/api_key 留空时，读取期回退主 LLM 取值。
-        # 这是「只配 LLM 就行」的落点——后续改主 LLM 配置自动联动；显式填了自己的值则不被覆盖。
+        # shared 的判定：
+        # 1) 显式共用：POST 存 provider=""（空标记）→ 完全跟随主 LLM，改主 LLM 自动联动；
+        # 2) 兼容旧态：同服务商 且 本端 api_base/api_key 留空 → 读取期回退主 LLM 取值。
+        # 这是「只配 LLM 就行」的落点——显式填了自己的值则不被覆盖。
         merged["shared"] = False
         provider = str(merged.get("provider") or "")
+        explicit_shared = provider == ""
         primary = self.get("llm.primary")
-        is_primary = (
-            isinstance(primary, dict) and str(primary.get("provider") or "") == provider
+        primary_provider = (
+            str(primary.get("provider") or "") if isinstance(primary, dict) else ""
         )
         base_blank = not str(merged.get("api_base") or "").strip()
         key_blank = not str(merged.get("api_key") or "").strip()
-        if is_primary and base_blank:
+        shared = bool(
+            isinstance(primary, dict)
+            and (
+                explicit_shared
+                or (primary_provider == provider and (base_blank or key_blank))
+            )
+        )
+        merged["shared"] = shared
+        if shared and isinstance(primary, dict):
+            # 共用态下服务商/模型/地址/密钥全部跟随主 LLM，不再要求单独填写：
+            # 服务商取主 LLM 的 provider；模型取该服务商默认向量模型。
+            merged["provider"] = primary_provider or "minimax"
             merged["api_base"] = str(primary.get("api_base") or "")
-            merged["shared"] = True
-        if is_primary and key_blank:
             merged["api_key"] = str(primary.get("api_key") or "")
-            merged["shared"] = True
+            try:
+                from app.llm.embeddings import EMBEDDING_PROVIDERS
+
+                merged["model"] = EMBEDDING_PROVIDERS.get(
+                    merged["provider"], {}
+                ).get("default_model", str(merged.get("model") or ""))
+            except Exception:  # noqa: BLE001 - 默认模型缺失不影响主流程
+                pass
         if not str(merged.get("api_base") or "").strip():
             # 非共用且未显式配置 → 回退该 provider 的默认地址，保持 GET 展示友好。
             # 延迟导入避免 config_service <-> embeddings 顶层循环依赖。
             try:
                 from app.llm.embeddings import EMBEDDING_PROVIDERS
 
-                merged["api_base"] = EMBEDDING_PROVIDERS.get(provider, {}).get(
-                    "default_base_url", ""
-                )
+                merged["api_base"] = EMBEDDING_PROVIDERS.get(
+                    provider or "minimax", {}
+                ).get("default_base_url", "")
             except Exception:  # noqa: BLE001 - 默认值缺失不影响主流程
                 merged["api_base"] = ""
         return merged

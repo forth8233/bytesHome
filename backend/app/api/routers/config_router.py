@@ -61,6 +61,7 @@ class EmbeddingIn(BaseModel):
     top_k: int = 3
     min_score: float = 0.35
     timeout: int = 10
+    shared: bool | None = None  # 显式共用标记：True → 存空，读取期完全跟随主 LLM
 
 
 class EmbeddingTestIn(BaseModel):
@@ -274,7 +275,7 @@ async def get_embedding_config(_: AdminUser, config: ConfigDep) -> dict[str, Any
 async def update_embedding_config(
     payload: EmbeddingIn, _: AdminUser, config: ConfigDep
 ) -> dict[str, Any]:
-    if payload.provider not in EMBEDDING_PROVIDERS:
+    if payload.provider not in EMBEDDING_PROVIDERS and not payload.shared:
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY,
             f"unknown embedding provider: {payload.provider}",
@@ -289,15 +290,29 @@ async def update_embedding_config(
         shared_now = bool(current.get("shared"))
         api_key = "" if (payload.provider != "minimax" or shared_now) else current.get("api_key", "")
 
+    # 显式共用（shared=True，来自「共用 LLM」形态的保存）：
+    # 服务商/模型/地址/密钥全部存空，读取期由 embedding_settings() 从主 LLM 继承，
+    # 实现「只配 LLM 就行」。无 shared 标记的旧前端/旧行为按原逻辑处理（保持兼容）。
+    if payload.shared:
+        provider = ""
+        model = ""
+    else:
+        provider = payload.provider
+        model = (
+            payload.model
+            or str(current.get("model") or "")
+            or EMBEDDING_PROVIDERS.get(payload.provider, {}).get("default_model", "")
+        )
+
     merged = {
         "enabled": bool(payload.enabled),
-        "provider": payload.provider,
-        "model": payload.model or current.get("model")
-        or EMBEDDING_PROVIDERS[payload.provider].get("default_model", ""),
+        "provider": provider,
+        "model": model,
         # 空 base/key 存空而非沿用旧值：读取期由 embedding_settings() 按"同 provider"回退主 LLM，
         # 用户只配 LLM 即可共用；显式填值则被持久化为专用配置。
-        "api_base": (payload.api_base or "").strip(),
-        "api_key": api_key,
+        # 显式共用（shared=True）时地址/密钥一律存空，DB 不留显式残留，读取期完全跟随主 LLM。
+        "api_base": "" if payload.shared else (payload.api_base or "").strip(),
+        "api_key": "" if payload.shared else api_key,
         "top_k": min(max(int(payload.top_k), 1), 10),
         "min_score": min(max(float(payload.min_score), 0.0), 1.0),
         "timeout": min(max(int(payload.timeout), 1), 60),
