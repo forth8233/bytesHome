@@ -147,6 +147,13 @@ class ActionGuard:
                         reasons.append(f"member {member.username} cannot control {entity_id}")
                         continue
 
+            # M0/F6 应急禁动：燃气/烟感/水浸期间禁止危险电器动作
+            from app.agent.emergency import emergency_block_reason
+
+            block = emergency_block_reason(action)
+            if block:
+                reasons.append(block)
+                continue
             param_error = rules.validate_params(full_service, data)
             if param_error:
                 reasons.append(param_error)
@@ -156,6 +163,20 @@ class ActionGuard:
                 RISK_BY_DOMAIN.get(domain, "medium"),
                 SERVICE_RISK_OVERRIDES.get(full_service, "low"),
             )
+            if domain in ("scene", "script"):
+                # V2.0 7.4/T11：按展开后实际动作最高风险定级，无法展开按 high
+                expanded = action.get("expanded_actions") or data.get("expanded_actions")
+                if expanded:
+                    for sub in expanded:
+                        sub_domain = str(sub.get("domain") or "")
+                        sub_service = f"{sub_domain}.{sub.get('service') or ''}"
+                        action_risk = max_risk(
+                            action_risk,
+                            RISK_BY_DOMAIN.get(sub_domain, "medium"),
+                            SERVICE_RISK_OVERRIDES.get(sub_service, "low"),
+                        )
+                else:
+                    action_risk = "high"
             code_risk = max_risk(code_risk, action_risk)
             signatures.append(action_signature(full_service, entity_id, data))
             normalized.append(

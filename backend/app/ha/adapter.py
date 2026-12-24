@@ -26,6 +26,7 @@ class HAAdapter:
         self.rest: HARestClient | None = None
         self.ws: HAWebSocketClient | None = None
         self.event_sink: EventSink | None = None
+        self.on_reconnect = None  # async callable(states) 重连对账钩子
         self.last_snapshot_at: datetime | None = None
         self.last_error: str | None = None
 
@@ -56,6 +57,8 @@ class HAAdapter:
                 return
             await self.registry.refresh(self.ws)
             await self.resync()
+            if self.on_reconnect is not None:
+                await self.on_reconnect(await self.cache.all())
         except Exception as exc:  # noqa: BLE001 - reconnect loop must survive
             self.last_error = str(exc)
             logger.exception("ha.snapshot.failed")
@@ -97,6 +100,7 @@ class HAAdapter:
                     entity_id=entity_id,
                     old_state=data.get("old_state"),
                     new_state=new_state,
+                    context=dict(event.get("context") or {}),
                 )
             )
 

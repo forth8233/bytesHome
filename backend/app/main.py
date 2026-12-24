@@ -21,6 +21,7 @@ from app.api.routers import (
     events,
     fastpath,
     health,
+    household,
     members,
     memories,
     proposals,
@@ -67,7 +68,8 @@ async def lifespan(app: FastAPI):
     adapter = HAAdapter(config, call_timeout_seconds=settings.ha_call_timeout_seconds)
     bus = EventBus()
     await bus.start()
-    pipeline = EventPipeline(config, adapter.registry, bus)
+    pipeline = EventPipeline(config, adapter.registry, bus,
+                             session_factory=SessionFactory)
     await pipeline.start()
     log_sink = EventLogSink(SessionFactory, bus.subscribe("persist"))
     await log_sink.start()
@@ -146,14 +148,44 @@ async def lifespan(app: FastAPI):
     decay_task = asyncio.create_task(
         run_periodic_decay(SessionFactory), name="space-profile-decay"
     )
+    # 7.6 重启恢复：executing 提案回读判定置 executed/failed，不重发
+    try:
+        await proposal_service.recover_executing()
+    except Exception:  # noqa: BLE001 恢复失败不阻塞启动，审计/日志可见
+        logger.exception("proposal.recover_executing_failed")
+    # 周期评估含 M1 睡前收尾信号组装与周报定时发送（默认关/影子，失败隔离）
     wiring_task = asyncio.create_task(
         run_periodic_wiring(
             SessionFactory, adapter, config,
             proposal_service=proposal_service, notifier=multi_notifier,
+            guard=guard,
+            # M5 独立通道：IM 直连（不经 HA）；配置未声明时明示不可用
+            independent_channel=channel_notifier,
         ),
         name="proactive-wiring",
     )
 
+    # M0/F5 重连对账：安全实体仍告警的补发通知（通知器此时已就绪）
+    async def _reconcile(states):
+        from sqlalchemy import select as _select
+
+        from app.agent.watchdog import reconcile_on_reconnect
+        from app.db.models import Member as _Member
+
+        async def _notify(entity_id, kind):
+            async with SessionFactory() as _s:
+                admin = await _s.scalar(
+                    _select(_Member).where(_Member.role == "admin").limit(1))
+            if admin is None:
+                return False
+            return bool(await multi_notifier.notify_alert(
+                admin, entity_id=entity_id,
+                suggestion=f"重连对账：{kind} 告警仍在持续", risk_level="high"))
+
+        async with SessionFactory() as _session:
+            await reconcile_on_reconnect(_session, states, notify=_notify)
+
+    adapter.on_reconnect = _reconcile
     app.state.config_service = config
     app.state.ha_adapter = adapter
     app.state.event_bus = bus
@@ -168,6 +200,9 @@ async def lifespan(app: FastAPI):
     app.state.reasoner = reasoner
     app.state.channel_manager = channel_manager
     app.state.schedule_runner = schedule_runner
+    app.state.session_factory = SessionFactory
+    app.state.multi_notifier = multi_notifier
+    app.state.channel_notifier = channel_notifier
     logger.info("app.started", auto_create_schema=settings.auto_create_schema)
     try:
         yield
@@ -272,6 +307,7 @@ def create_app() -> FastAPI:
     application.include_router(proposals.router)
     application.include_router(sse.router)
     application.include_router(stats.router)
+    application.include_router(household.router)
 
     @application.get("/")
     async def root() -> dict[str, str]:

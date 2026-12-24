@@ -80,6 +80,7 @@ class EventLogSink:
                             old_state=_clip(event.old_state),
                             new_state=_clip(event.new_state),
                             risk_pre=event.risk_pre,
+                            origin=getattr(event, 'origin', 'unknown'),
                             window_id=event.window_id,
                             dropped_count=event.dropped_count,
                             occurred_at=event.occurred_at,

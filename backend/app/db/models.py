@@ -82,6 +82,31 @@ class MemberPreference(Base):
     updated_at: Mapped[datetime] = _ts()
 
 
+class HabitSuppression(Base):
+    """习惯抑制标记（V2.0 8.3）：删除习惯后防重学，用户可解除。
+
+    key/scope/member_id 与被删 MemberPreference 对应；expires_at 为空 =
+    直到手动解除。学习路径（空间观察/非手动偏好写入）命中活跃标记即跳过。
+    """
+
+    __tablename__ = "habit_suppression"
+    __table_args__ = (
+        UniqueConstraint("key", "scope", "member_id",
+                         name="uq_habit_suppression_key_scope_member"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    key: Mapped[str] = mapped_column(String(128), index=True)
+    scope: Mapped[str] = mapped_column(String(16), default="member")
+    member_id: Mapped[int | None] = mapped_column(
+        ForeignKey("member.id", ondelete="CASCADE"), nullable=True, index=True)
+    category: Mapped[str] = mapped_column(String(16), default="")
+    created_by: Mapped[int | None] = mapped_column(
+        ForeignKey("member.id", ondelete="SET NULL"), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = _ts()
+
+
 class Space(Base):
     """空间信息：房间归谁、什么类型（elderly/child 等），主动推理先定空间归属。"""
 
@@ -134,6 +159,8 @@ class ProcessedEventLog(Base):
     old_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
     new_state: Mapped[str | None] = mapped_column(String(64), nullable=True)
     risk_pre: Mapped[str] = mapped_column(String(16), default="low")
+    # M0/F1：状态变化来源归因 agent/ha_automation/human_ui/human_physical/unknown
+    origin: Mapped[str] = mapped_column(String(24), default="unknown")
     window_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     dropped_count: Mapped[int] = mapped_column(Integer, default=0)
     occurred_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
@@ -160,9 +187,15 @@ class Proposal(Base):
     # V1.7-d 主动分级：默认 L2b/skip 保持现有全审批行为
     grade: Mapped[str] = mapped_column(String(8), default="L2b")
     timeout_default: Mapped[str] = mapped_column(String(8), default="skip")
+    # M0/F2：决策来源 human/timeout/rule；超时执行不算采纳。空=未决策/存量
+    decision_source: Mapped[str] = mapped_column(String(16), default="")
+    # M0/F3：至少一个通知渠道发送成功才允许超时默认执行
+    notify_delivered: Mapped[bool] = mapped_column(Boolean, default=False)
     thought: Mapped[str] = mapped_column(Text, default="")
     suggestion: Mapped[str] = mapped_column(Text, default="")
     actions_json: Mapped[str] = mapped_column(Text, default="[]")
+    # V2.0/F7：脱敏决策快照（触发/设备状态/召回偏好/在场/模型与版本），供错例回放
+    context_json: Mapped[str] = mapped_column(Text, default="{}")
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     member_id: Mapped[int | None] = mapped_column(
         ForeignKey("member.id", ondelete="SET NULL"), nullable=True

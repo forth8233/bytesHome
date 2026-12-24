@@ -8,6 +8,7 @@ from app.events.filters import attribute_delta
 from app.events.models import EventType, ProcessedEvent, RawEvent
 from app.events.risk import pre_risk
 from app.ha.registry import RegistryCache
+from app.memory.origin import classify_origin
 
 _UNKNOWN_STATES = frozenset({"unavailable", "unknown"})
 
@@ -57,6 +58,7 @@ def normalize(
     window_id: str | None = None,
     dropped_count: int = 0,
     suppressed_count: int = 0,
+    agent_ha_user_id: str = "",
 ) -> ProcessedEvent:
     delta = (
         attribute_delta(raw.old_state, raw.new_state)
@@ -93,4 +95,6 @@ def normalize(
         window_id=window_id,
         dropped_count=dropped_count,
         suppressed_count=suppressed_count,
+        origin=classify_origin(raw.context, entity_id=raw.entity_id,
+                               agent_ha_user_id=agent_ha_user_id),
     )

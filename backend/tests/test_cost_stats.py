@@ -61,8 +61,12 @@ async def test_aggregate_by_day_path_model_and_cost(session) -> None:
     assert result["by_model"]["unknown-x"]["priced"] is False
     assert result["by_model"]["unknown-x"]["cost"] == 0.0
     assert result["by_day"]["2026-12-24"]["calls"] == 4
-    # 快路径 2 次（denied 不计），慢思考 2 次
-    assert result["fast_path"] == {"fast_handled": 2, "slow_calls": 2, "share": 0.5}
+    # F10 按请求计数：无聊天记录时回退估算。fast_path.scene 与同请求
+    # execute 成对写入不重复计，快路径请求 1；慢思考请求 2（chat trace）
+    fast_path = result["fast_path"]
+    assert fast_path["fast_handled"] == 1 and fast_path["slow_calls"] == 2
+    assert fast_path["user_requests"] == 3 and fast_path["share"] == round(1 / 3, 4)
+    assert fast_path["source"] == "audit_trace_fallback"
 
 
 async def test_check_budget_unlimited_and_exceeded(session) -> None:

@@ -108,7 +108,7 @@ async def test_space_memory_sink_consumes_and_isolates_failures(
                 event_type="state_changed",
                 old_state="off",
                 new_state="on",
-                occurred_at=datetime(2026, 12, 24, 11, 0, tzinfo=timezone.utc),
+                occurred_at=datetime(2026, 12, 24, 11, 0, tzinfo=timezone.utc), origin="human_physical",
             )
         )
         await asyncio.wait_for(queue.join(), timeout=2)
@@ -153,7 +153,13 @@ async def test_process_expired_proposals_auto_approves_only_l2a_execute(
                 timeout_default="execute",
                 status="pending",
                 member_id=member.id,
+                notify_delivered=True,
                 expire_at=now - timedelta(minutes=1),
+                # D2：超时执行仅白名单首发场景 + 可逆动作
+                source="homecoming",
+                entity_id="light.entry",
+                actions_json='[{"domain": "light", "service": "turn_on",'
+                             ' "entity_id": "light.entry", "data": {}}]',
             ),
             Proposal(
                 dedupe_key="skip",
@@ -176,7 +182,7 @@ async def test_process_expired_proposals_auto_approves_only_l2a_execute(
         await session.commit()
         ids = [row.id for row in proposals]
 
-        result = await process_expired_proposals(session, now)
+        result = await process_expired_proposals(session, now, timeout_execute_enabled=True)
         assert result["scanned"] == 2
         assert result["auto_approved_ids"] == [ids[0]]
         assert result["timed_out_ids"] == [ids[1]]
@@ -200,7 +206,7 @@ async def test_process_expired_proposals_auto_approves_only_l2a_execute(
         }
 
         # 幂等：再次处理不重复推进
-        again = await process_expired_proposals(session, now)
+        again = await process_expired_proposals(session, now, timeout_execute_enabled=True)
         assert again["scanned"] == 0
 
 

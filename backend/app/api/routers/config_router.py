@@ -36,6 +36,8 @@ class LLMConfigIn(BaseModel):
     fallback_model: str | None = None
     fallback_api_base: str | None = None
     fallback_api_key: str | None = None
+    # D5：在线模型默认关闭；配置在线 provider 须显式传 True 表示知情开启
+    online_model_enabled: bool = False
 
 
 class LLMTestIn(BaseModel):
@@ -117,6 +119,13 @@ async def update_global_config(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, f"unknown settings: {sorted(unknown)}"
         )
+    household = payload.get("household")
+    if isinstance(household, dict) and (
+            household.get("multi_tenant")
+            or household.get("mode") not in (None, "single")):
+        # D4：本期单户，不做多租户
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "本期单户部署，不支持多租户（D4）")
     current = config.global_settings()
     current.update(payload)
     await config.set("global", current)
@@ -149,6 +158,17 @@ async def update_llm_config(payload: LLMConfigIn, _: AdminUser, config: ConfigDe
         except ValueError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
 
+    providers = [payload.provider]
+    if payload.fallback_provider:
+        providers.append(payload.fallback_provider)
+    online = [name for name in providers
+              if get_provider(name).get("privacy") == "online"]
+    if online and not payload.online_model_enabled:
+        # D5：在线模型默认关闭，开启须显式配置并知情（数据出内网）
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            "在线模型默认关闭（D5）；开启须显式传 online_model_enabled=true，"
+            "并知悉设备状态摘要等数据将发送至在线服务")
     current = config.llm_settings("primary")
     api_key = payload.api_key
     if api_key in (None, "", "***"):
@@ -183,8 +203,14 @@ async def update_llm_config(payload: LLMConfigIn, _: AdminUser, config: ConfigDe
             "max_tokens": payload.max_tokens,
         }
     await config.set("llm.fallback", fallback, encrypted=True)
+    settings = config.global_settings()
+    settings["llm_online"] = {"enabled": bool(online),
+                              "acknowledged": bool(online)}
+    await config.set("global", settings)
 
-    return {"saved": True, "primary": _mask_llm(primary), "fallback": _mask_llm(fallback) if fallback else None}
+    return {"saved": True, "primary": _mask_llm(primary),
+            "fallback": _mask_llm(fallback) if fallback else None,
+            "online_model_enabled": bool(online)}
 
 
 @router.post("/llm/test")

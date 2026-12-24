@@ -38,8 +38,13 @@ async def _make_space(session, room_type: str = "normal") -> Space:
 
 
 async def _observe(session, space_id: int, dimension: str, value: str, times: int) -> None:
-    for _ in range(times):
-        await record_space_observation(session, space_id, "evening", dimension, value)
+    # M0/F1：证据按自然日计，跨日喂观察
+    from datetime import datetime, timedelta
+
+    base = datetime(2026, 12, 1, 19, 0)
+    for i in range(times):
+        await record_space_observation(session, space_id, "evening", dimension, value,
+                                       now=base + timedelta(days=i))
 
 
 def test_scene_registry_complete() -> None:

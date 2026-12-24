@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.adjustment import SCENES, build_adjustment_plan
+from app.agent.grading import THRESHOLD_VERSION
 from app.db.models import AuditLog, Space
 
 logger = structlog.get_logger(__name__)
@@ -50,10 +51,12 @@ def detect_triggered_scenes(now: datetime, context: dict[str, Any]) -> list[tupl
     """纯判定：返回 [(scene_key, space_id|None)]。space_id=None 表示全屋/默认空间。"""
     triggered: list[tuple[str, int | None]] = []
     spaces: dict[Any, dict[str, Any]] = context.get("spaces") or {}
-    if context.get("arrived_member_ids"):
+    # M2 回家迎接接管（已配置实体）时，通用 arrive_home 不重复触发
+    if context.get("arrived_member_ids") and not context.get("homecoming_takeover"):
         for space_id in context.get("arrive_space_ids") or [None]:
             triggered.append(("arrive_home", space_id))
-    if context.get("all_away"):
+    # F9：两阶段离家节能接管时，通用 leave_home 场景不再重复触发
+    if context.get("all_away") and not context.get("leave_home_two_stage"):
         for space_id in context.get("leave_space_ids") or [None]:
             triggered.append(("leave_home", space_id))
     bedtime = _parse_hhmm(str(context.get("bedtime", "22:30")), time(22, 30))
@@ -61,14 +64,24 @@ def detect_triggered_scenes(now: datetime, context: dict[str, Any]) -> list[tupl
     if context.get("any_home", True):
         if _in_window(now, bedtime, 15):
             triggered.append(("bedtime", context.get("bedroom_space_id")))
-        if _in_window(now, wake, 15):
+        # M3 起床预备接管（已配置实体）时，通用 wake_up 不重复触发
+        if _in_window(now, wake, 15) and not context.get("wake_up_takeover"):
             triggered.append(("wake_up", context.get("bedroom_space_id")))
     for raw_id, info in spaces.items():
         vacant = info.get("vacant_minutes")
-        if vacant is not None and vacant >= 30 and not info.get("occupied", False):
+        if vacant is not None and vacant >= 30 and not info.get("occupied", False) \
+                and "vacancy_saving" not in (context.get("comfort_takeover") or set()):
             triggered.append(("vacancy_saving", int(raw_id)))
     # 其余场景留接口：调用方以 scene_signals 传入已判定的信号
     for scene_key, signal in (context.get("scene_signals") or {}).items():
+        # M3 起夜微光接管时，通用 night_path 不重复触发
+        if scene_key == "night_path" and context.get("night_light_takeover"):
+            continue
+        # M4 舒适场景接管（已配置实体）时，通用同名场景不重复触发
+        from app.agent.comfort import TAKEOVER_MAP
+        takeover = context.get("comfort_takeover") or set()
+        if TAKEOVER_MAP.get(scene_key) in takeover:
+            continue
         if scene_key in SCENES and signal:
             space_id = signal.get("space_id") if isinstance(signal, dict) else None
             triggered.append((scene_key, space_id))
@@ -193,6 +206,23 @@ async def evaluate_adjustment_triggers(
                     member_id=member_id, source="adjustment",
                     grade=grade, timeout_default=action["timeout_default"],
                     auto_execute=(grade == "L1"),
+                    # F7 决策快照：触发场景/召回画像/在场/阈值版本
+                    context={
+                        "trigger": {"scene": scene_key, "space_id": space_id,
+                                    "dimension": action["dimension"]},
+                        "device_states": {
+                            ha_action["entity_id"]:
+                            (context.get("entity_states") or {}).get(
+                                ha_action["entity_id"], {})
+                        },
+                        "recalled_preferences": {
+                            action["dimension"]: action.get("target_value")
+                        },
+                        "presence": context.get("presence") or {},
+                        "model": "rule",
+                        "prompt_version": "",
+                        "threshold_version": THRESHOLD_VERSION,
+                    },
                 )
                 entry["proposal_id"] = created["id"] if created else None
             (result["auto_execute"] if grade == "L1" else result["proposals"]).append(entry)

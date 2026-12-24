@@ -85,6 +85,10 @@ async def build_adjustment_plan(
             action_kind=scene["kind"],
             overrides_manual=bool(context.get("overrides_manual")),
             explicit=bool(context.get("explicit")),
+            feedback_count=int(entry.get("evidence_count") or 0),
+            readiness=readiness,
+            signals_fresh=bool(context.get("signals_fresh", True)),
+            l1_enabled=bool(context.get("l1_enabled", True)),
         )
         grade = decision["grade"]
         # 场景默认档封顶：证据再足也不超过场景设计上限（L2b 场景不自动升 L1）

@@ -58,6 +58,21 @@ def evaluate_child_reminder(
     steps = list(cfg["escalate_minutes"])
     if overdue < steps[0]:
         return []
+    # 信号缺失明说（6.9）：传感器离线/手机没电只说无法判断，
+    # 不输出「未回家」也不输出「一切正常」
+    if snapshot.get("signal_missing") or snapshot.get("presence_unknown") \
+            or snapshot.get("signal_status") in (
+                "offline", "sensor_offline", "phone_off", "unavailable"):
+        return [{
+            "kind": "child_signal_unknown",
+            "level": 1,
+            "audience": "parents",
+            "conclusion": "unknown",
+            "message": "无法判断孩子是否到家（到家信号缺失：传感器离线或手机没电）",
+            "overdue_minutes": int(overdue),
+            "last_signal": (snapshot.get("last_signal") or None),
+            "window_end": window_end.isoformat(),
+        }]
     level = 1 + sum(1 for step in steps[1:] if overdue >= step)
     last = snapshot.get("last_signal") or {}
     audiences = {1: "parent_one", 2: "parents", 3: "parents"}
@@ -86,7 +101,26 @@ def evaluate_elder_reminder(
     if not cfg["enabled"] or snapshot.get("away") or snapshot.get("suppressed"):
         return []
     last_activity = snapshot.get("last_activity_at")
-    if not isinstance(last_activity, datetime):
+    if not isinstance(last_activity, datetime) \
+            or snapshot.get("signal_missing") \
+            or snapshot.get("signal_status") in (
+                "offline", "sensor_offline", "unavailable"):
+        # 信号缺失明说：无活动数据时无法判断，不报「一切正常」也不报无活动
+        active_start = _hhmm(cfg["active_start"], time(7, 0))
+        active_end = _hhmm(cfg["active_end"], time(21, 0))
+        if active_start <= now.time() < active_end and (
+                snapshot.get("signal_missing")
+                or snapshot.get("signal_status")):
+            return [{
+                "kind": "elder_signal_unknown",
+                "level": 1,
+                "audience": "cohabiting_family",
+                "conclusion": "unknown",
+                "message": "无法判断老人活动情况（活动传感器离线或信号缺失）",
+                "last_activity_at": last_activity.isoformat()
+                if isinstance(last_activity, datetime) else None,
+                "last_space": snapshot.get("last_space"),
+            }]
         return []
     responded = snapshot.get("voice_responded_at")
     if isinstance(responded, datetime) and responded > last_activity:
@@ -122,6 +156,20 @@ def evaluate_elder_reminder(
         "last_activity_at": last_activity.isoformat(),
         "last_space": snapshot.get("last_space"),
     }]
+
+
+SAFETY_REMINDER_KINDS = frozenset({
+    "child_not_home", "elder_inactive", "gas", "smoke", "water",
+    "door_open", "lock_unlocked",
+    "child_signal_unknown", "elder_signal_unknown",
+})
+
+
+def should_suppress_reminder(kind: str, consecutive_rejects: int) -> bool:
+    """T12/6.10：安全类豁免拒绝冷却与降级，连拒也不抑制；非安全连拒 3 次抑制。"""
+    if kind in SAFETY_REMINDER_KINDS:
+        return False
+    return consecutive_rejects >= 3
 
 
 async def dispatch_reminders(events: list[dict[str, Any]], notifier, members: dict[str, Any]) -> int:

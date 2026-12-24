@@ -1,12 +1,15 @@
 from datetime import datetime
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import AdminUser, CurrentUser, DbSession
 from app.db.models import Member
-from app.memory.service import MemoryService, delete_habit, habits_overview
+from app.memory.learning import export_replay_cases_json, list_replay_cases
+from app.memory.service import (MemoryService, delete_habit,
+                                get_space_profile, habits_overview,
+                                list_suppressions, release_suppression)
 
 router = APIRouter(prefix="/api/memories", tags=["memories"])
 
@@ -157,3 +160,82 @@ async def delete_habit_endpoint(
 ) -> dict[str, Any]:
     """删除单条习惯（本人或管理员），删除写审计。"""
     return await delete_habit(session, user, pref_id, ip=_client_ip(request))
+
+
+def _parse_since(since: str | None) -> datetime | None:
+    if not since:
+        return None
+    try:
+        return datetime.fromisoformat(since.replace("Z", "+00:00")) \
+            .replace(tzinfo=None)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "since 须为 ISO 时间") from exc
+
+
+@habits_router.get("/replay-cases")
+async def get_replay_cases(user: CurrentUser, session: DbSession,
+                           limit: int = Query(default=100, ge=1, le=1000),
+                           since: str | None = None) -> dict[str, Any]:
+    """错例回放集（V2.0 8.4；权限同 habits）。"""
+    cases = await list_replay_cases(session, limit, since=_parse_since(since))
+    return {"count": len(cases), "cases": cases}
+
+
+@habits_router.get("/replay-cases/export")
+async def export_replay_cases(user: CurrentUser, session: DbSession,
+                              limit: int = Query(default=500, ge=1, le=1000),
+                              since: str | None = None) -> Response:
+    """导出回放集 JSON（改 prompt/换模型/调阈值前回放对比）。"""
+    payload = await export_replay_cases_json(
+        session, limit, since=_parse_since(since))
+    return Response(
+        content=payload, media_type="application/json",
+        headers={"Content-Disposition":
+                 'attachment; filename="replay-cases.json"'})
+
+
+@habits_router.get("/space-profiles")
+async def get_space_profiles(user: CurrentUser, session: DbSession,
+                             time_bucket: str | None = None
+                             ) -> dict[str, Any]:
+    """空间画像查询（V2.0 11 待新增；按空间/时段/readiness）。"""
+    overview = await habits_overview(session, user)
+    spaces = overview["spaces"]
+    if time_bucket is not None:
+        spaces = [{**sp, "profile": [e for e in sp["profile"]
+                                     if e["time_bucket"] == time_bucket]}
+                  for sp in spaces]
+    return {"spaces": spaces}
+
+
+@habits_router.get("/space-profiles/{space_id}")
+async def get_one_space_profile(space_id: int, user: CurrentUser,
+                                session: DbSession,
+                                time_bucket: str | None = None
+                                ) -> dict[str, Any]:
+    from app.db.models import Space
+
+    space = await session.get(Space, space_id)
+    if space is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "space not found")
+    return {"space_id": space.id, "space_name": space.name,
+            "room_type": space.room_type,
+            "profile": await get_space_profile(session, space_id, time_bucket)}
+
+
+@habits_router.get("/habit-suppressions")
+async def get_suppressions(user: CurrentUser, session: DbSession
+                           ) -> dict[str, Any]:
+    """抑制标记清单（V2.0 8.3）。"""
+    items = await list_suppressions(session, user)
+    return {"count": len(items), "suppressions": items}
+
+
+@habits_router.delete("/habit-suppressions/{suppression_id}")
+async def delete_suppression(suppression_id: int, request: Request,
+                             user: CurrentUser, session: DbSession
+                             ) -> dict[str, Any]:
+    """解除抑制标记，解除后可重新学习。"""
+    return await release_suppression(
+        session, user, suppression_id, ip=_client_ip(request))

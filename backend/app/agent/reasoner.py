@@ -12,12 +12,15 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.context import ContextBuilder
+from app.agent.grading import THRESHOLD_VERSION
+from app.agent.prompt import PROMPT_VERSION
 from app.agent.schema import AgentProposal
 from app.core.logging import scrub_text
 from app.db.models import Member, ReasoningTrace
 from app.events.models import ProcessedEvent
 from app.llm.client import LLMClient, LLMResult
 from app.safety.guard import RISK_RANK, ActionGuard
+from app.services.cost import resolve_slow_path_settings
 
 logger = structlog.get_logger(__name__)
 
@@ -107,8 +110,18 @@ class Reasoner:
 
         member_id = await self._target_member()
         bundle = await self._builder.build(event, member_id=member_id)
+        # 预算超限且配 fallback 才切备用模型；否则 None 保持 primary
+        slow_settings = None
+        try:
+            async with self._session_factory() as _session:
+                slow_settings = await resolve_slow_path_settings(
+                    _session, self._config)
+        except Exception:  # noqa: BLE001
+            logger.exception("reasoner.slow_path_settings_failed")
+        extra = {"settings": slow_settings} if slow_settings else {}
         result = await self._client.structured_with_fallback(
-            bundle.messages, AgentProposal, schema_name="agent_proposal"
+            bundle.messages, AgentProposal, schema_name="agent_proposal",
+            **extra,
         )
         trace_id = await self._write_trace(result, bundle, event)
 
@@ -157,6 +170,25 @@ class Reasoner:
             risk_source=self._risk_source(guard.risk_level, parsed.risk_hint, event.risk_pre),
             trace_id=trace_id,
             member_id=member_id,
+            # F7 决策快照（落库前脱敏）：触发事件/相关设备/召回偏好/版本
+            context={
+                "trigger": {
+                    "entity_id": event.entity_id,
+                    "domain": event.domain,
+                    "event_type": event.event_type,
+                    "old_state": event.old_state,
+                    "new_state": event.new_state,
+                    "risk_pre": event.risk_pre,
+                    "occurred_at": event.occurred_at.isoformat()
+                    if event.occurred_at else None,
+                },
+                "device_states": bundle.entities,
+                "recalled_preferences": bundle.preferences,
+                "presence": {},
+                "model": result.model,
+                "prompt_version": PROMPT_VERSION,
+                "threshold_version": THRESHOLD_VERSION,
+            },
         )
         if record is None:
             return
@@ -172,7 +204,8 @@ class Reasoner:
         if self._notifier is not None and member_id is not None:
             member = await self._load_member(member_id)
             if member is not None:
-                await self._notifier.notify_proposal(member, record)
+                delivered = await self._notifier.notify_proposal(member, record)
+                await self._proposals.mark_notify_delivered(record["id"], bool(delivered))
 
     async def _raise_alert(
         self, event: ProcessedEvent, parsed: AgentProposal, trace_id: str, member_id: int | None

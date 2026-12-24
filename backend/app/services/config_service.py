@@ -21,6 +21,175 @@ DEFAULT_GLOBAL: dict[str, Any] = {
     "feedback_cooldown_seconds": 3600,
     "feedback_reject_threshold": 2,
     "notify_min_interval_seconds": 300,
+    # M0 可信底座（V2.0 14.2）：L1 与超时执行默认关闭，门禁通过后显式打开
+    "m0": {
+        "l1_enabled": False,
+        "timeout_execute_enabled": False,
+        # D2：超时默认执行仅限首发场景白名单（L2a 可逆动作）；清空即全部不超时执行。
+        # 即使打开 timeout_execute_enabled，白名单外/不可逆动作仍转 cancelled。
+        "timeout_execute_scenes": ["homecoming", "wake_up"],
+        "agent_ha_user_id": "",
+        "agent_action_match_seconds": 30,
+        "timeout_execute_window_seconds": 120,
+        "heartbeat_interval_seconds": 60,
+        "heartbeat_alert_after_seconds": 180,
+        "emergency": {"gas_entities": [], "smoke_entities": [], "water_entities": []},
+    },
+    # M1 睡前收尾（V2.0 6.3）：影子运行默认开，先记录不打扰；关影子后走 L2b 先问后做
+    "bedtime": {
+        "enabled": True,
+        "shadow_mode": True,
+        "bedtime": "22:30",
+        "window_minutes": 45,
+        # 信号快照组装（V2.0 6.3）：实体清单为空时按 Space.entity_prefix/room_type
+        # 与实体名启发式从 StateCache 推导；配置清单优先且更可靠。
+        "public_light_entity_ids": [],
+        "media_entity_ids": [],
+        "curtain_entity_ids": [],
+        "bedroom_light_entity_ids": [],
+        "bedroom_climate_entity_ids": [],
+        "door_entity_ids": [],
+        "window_entity_ids": [],
+        "lock_entity_ids": [],
+        "public_occupancy_entity_ids": [],
+        "keep_on_entity_ids": [],
+        "sleep_temperature": None,
+        "sleep_temperature_learned": False,
+    },
+    # F9 离家节能两阶段（V2.0 6.4）：影子默认开；阶段一空调回退温度可配置，
+    # 阶段二离家超 30 分钟关灯/影音/空调走 L2b。M0 开关默认关不受影响。
+    "leave_home": {
+        "enabled": True,
+        "shadow_mode": True,
+        "cool_fallback_temperature": 28.0,
+        "heat_fallback_temperature": 17.0,
+        "stage1_after_minutes": 5,
+        "stage2_after_minutes": 30,
+        "exclude_entity_ids": [],
+        "pet_home": False,
+        "reminder_entity_ids": [],
+    },
+    # M2 回家迎接（V2.0 6.5）：影子默认开；实体未配置时不触发、不接管通用场景
+    "homecoming": {
+        "enabled": True,
+        "shadow_mode": True,
+        "min_away_minutes": 30,
+        "entry_light_entity_id": "",
+        "entry_entities": [],
+        "climate_entities": [],
+        "fresh_air_entity_id": "",
+        "co2_threshold": 1000,
+        "pm25_threshold": 35,
+        "cooldown_minutes": 30,
+    },
+    # M3 起夜微光（V2.0 6.6/D1）：影子默认开；走廊/卫生间低亮度单独授权默认关，
+    # 老人卧室内不开例外。传感器未配置时不做。
+    "night_light": {
+        "enabled": True,
+        "shadow_mode": True,
+        "night_start": "23:00",
+        "night_end": "06:00",
+        "brightness_pct": 10,
+        "max_brightness_pct": 20,
+        "vacant_off_minutes": 3,
+        "sensors": [],
+        "d1_authorized": False,
+        "authorized_light_entity_ids": [],
+    },
+    # M3 起床预备（V2.0 6.7）：影子默认开；节假日起床未设置则节假日不触发
+    "wake_up": {
+        "enabled": True,
+        "shadow_mode": True,
+        "wake_time": "07:00",
+        "holiday_wake_time": "",
+        "holiday_dates": [],
+        "workday_dates": [],
+        "pre_wake_minutes": 10,
+        "propose_hour": 20,
+        "climate_entities": [],
+        "curtain_entities": [],
+        "light_entities": [],
+        "ventilation_entity_id": "",
+        "room_type": "normal",
+        "shared_room_different_schedule": False,
+    },
+    # M4 舒适类（V2.0 6.8/6.10）：影子默认开、先问后做；实体未配置不触发/不接管
+    "comfort": {
+        "enabled": True,
+        "shadow_mode": True,
+        "suppression": {
+            "daily_cap": 5, "quiet_start": "22:30", "quiet_end": "07:00",
+            "reject_cooldown_base_minutes": 30, "manual_yield_minutes": 30,
+            "median_target": 3,
+        },
+        "scenes": {
+            "air_quality": {"enabled": True, "shadow_mode": True,
+                            "co2_entity_id": "", "pm25_entity_id": "",
+                            "fresh_air_entity_id": "",
+                            "co2_threshold": 1000, "pm25_threshold": 35},
+            "climate_comfort": {"enabled": True, "shadow_mode": True,
+                                "temperature_entity_id": "",
+                                "humidity_entity_id": "",
+                                "presence_entity_id": "",
+                                "climate_entity_id": "",
+                                "dehumidifier_entity_id": "",
+                                "humidifier_entity_id": "",
+                                "target_temperature": None,
+                                "humidity_low": 40, "humidity_high": 60,
+                                "space_id": None, "room_type": "normal"},
+            "shower": {"enabled": True, "shadow_mode": True,
+                       "humidity_entity_id": "", "exhaust_entity_id": "",
+                       "humidity_rise_threshold": 10},
+            "cooking": {"enabled": True, "shadow_mode": True,
+                        "range_hood_entity_id": "",
+                        "kitchen_power_entity_id": "",
+                        "power_threshold_w": 100, "exhaust_entity_id": ""},
+            "movie": {"enabled": True, "shadow_mode": True,
+                      "media_entity_id": "", "light_entities": [],
+                      "curtain_entities": []},
+            "vacancy_saving": {"enabled": True, "shadow_mode": True,
+                               "presence_entity_id": "",
+                               "vacant_minutes_threshold": 30,
+                               "adjust_entities": [], "shutdown_entities": [],
+                               "room_type": "normal"},
+            "lighting_sunlight": {"enabled": True, "shadow_mode": True,
+                                  "illuminance_entity_id": "",
+                                  "sun_entity_id": "sun.sun",
+                                  "low_lux": 50, "high_lux": 1000,
+                                  "light_entities": [],
+                                  "curtain_entities": []},
+        },
+    },
+    # M5 看护（V2.0 6.9/15 D3）：影子验证默认开、不进自动升级链；
+    # 独立通道默认未配置（明示不可用不假装送达），显式配置后才可用
+    "care": {
+        "shadow_validation": True,
+        "auto_escalation_enabled": False,
+        "independent_channel_configured": False,
+        "ack_timeout_minutes": 15,
+        "escalation_interval_minutes": 15,
+        "delivery_timeout_minutes": 5,
+        "contacts": [],
+        "child": {},
+        "elder": {},
+    },
+    # 周报定时发送（V2.0 8.3）：默认关 + 影子开；两者都显式改才真发送。
+    # weekday: 0=周一 .. 6=周日；到点后当周只发/记一次。
+    "weekly_digest": {
+        "enabled": False,
+        "shadow_mode": True,
+        "weekday": 0,
+        "hour": 9,
+        "minute": 0,
+    },
+    # 全屋/房间/场景暂停（V2.0 11 POST /api/control/pause|resume）：
+    # {paused, paused_until(ISO,本地), paused_by, scopes: {"scene:x"/"room:y": {...}}}
+    "control": {"paused": False, "paused_until": None, "paused_by": None,
+                "scopes": {}},
+    # D4：本期单户部署，不做多租户；配置层拒绝改成多户。
+    "household": {"mode": "single", "multi_tenant": False},
+    # D5：在线模型默认关闭；开启须在 LLM 配置时显式勾选 online_model_enabled。
+    "llm_online": {"enabled": False, "acknowledged": False},
     "llm_rate_limit_per_minute": 30,
     # V1.7-c 成本账：日 token 预算（0=不限，只判定不拦截）；模型单价元/百万 tokens
     "daily_token_budget": 0,
@@ -154,6 +323,21 @@ class ConfigService:
         fast_path = dict(DEFAULT_GLOBAL["fast_path"])
         fast_path.update(merged.get("fast_path") or {})
         merged["fast_path"] = fast_path
+        m0 = dict(DEFAULT_GLOBAL["m0"])
+        m0.update(merged.get("m0") or {})
+        merged["m0"] = m0
+        bedtime = dict(DEFAULT_GLOBAL["bedtime"])
+        bedtime.update(merged.get("bedtime") or {})
+        merged["bedtime"] = bedtime
+        leave_home = dict(DEFAULT_GLOBAL["leave_home"])
+        leave_home.update(merged.get("leave_home") or {})
+        merged["leave_home"] = leave_home
+        for section in ("homecoming", "night_light", "wake_up", "comfort",
+                        "care", "weekly_digest", "control", "household",
+                        "llm_online"):
+            values = dict(DEFAULT_GLOBAL[section])
+            values.update(merged.get(section) or {})
+            merged[section] = values
         return merged
 
     def llm_settings(self, which: str = "primary") -> dict[str, Any]:

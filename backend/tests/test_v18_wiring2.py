@@ -23,7 +23,8 @@ from app.safety.guard import GuardResult
 
 class FakeConfig:
     def global_settings(self):
-        return {"proposal_timeout_seconds": 900, "proposal_dedupe_seconds": 600}
+        return {"proposal_timeout_seconds": 900, "proposal_dedupe_seconds": 600,
+                "m0": {"l1_enabled": True, "timeout_execute_enabled": True}}
 
 
 class FakeGuard:
@@ -154,8 +155,9 @@ def test_detect_scenes():
 async def test_trigger_routing_and_cooldown(factory):
     member, space = await _member_space(factory)
     async with factory() as s:  # 灯光画像证据>=7 -> auto -> L1 待执行
-        for _ in range(7):
-            await record_space_observation(s, space.id, "evening", "light", "on")
+        for i in range(7):
+            await record_space_observation(s, space.id, "evening", "light", "on",
+                                           now=datetime(2026, 12, 17, 19, 0) + timedelta(days=i))
     svc = _service(factory)
     now = datetime(2026, 12, 24, 19, 0)
     ctx = {"arrived_member_ids": [member.id], "arrive_space_ids": [space.id],
@@ -238,6 +240,7 @@ async def test_periodic_decay_runs_and_survives(factory):
         await record_space_observation(s, space.id, "evening", "light", "on")
         row = await s.scalar(select(MemberPreference))
         row.evidence_count = 8
+        row.value_json = "{}"  # F8：无季节标记按日历天数衰减（原行为）
         row.updated_at = datetime(2026, 10, 1)  # >30 天
         await s.commit()
     task = asyncio.create_task(

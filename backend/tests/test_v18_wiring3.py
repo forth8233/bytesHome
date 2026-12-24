@@ -124,13 +124,26 @@ async def test_wiring_cycle_dispatches_and_dedupes(factory):
             sent.append((member.id, suggestion))
             return True
 
+    # D3 默认：影子验证只记录判定，不发升级（旧直发行为已按 V2.0 15 D3 变更）
+    shadow_config = FakeConfig({"presence_map": {"person.kid": kid.id},
+                                "care": {"elder": {"enabled": False}}})
+    r0 = await run_wiring_cycle(factory, Adapter(), shadow_config,
+                                notifier=Notifier(), now=now)
+    assert r0["reminders_sent"] == 0 and sent == []
+    assert r0["care"]["mode"] == "shadow"
+    # 显式关影子+开自动升级+声明独立通道后，经独立通道（不经 HA）送达
     config = FakeConfig({"presence_map": {"person.kid": kid.id},
-                         "care": {"elder": {"enabled": False}}})
-    r1 = await run_wiring_cycle(factory, Adapter(), config, notifier=Notifier(), now=now)
-    r2 = await run_wiring_cycle(factory, Adapter(), config, notifier=Notifier(),
+                         "care": {"elder": {"enabled": False},
+                                  "shadow_validation": False,
+                                  "auto_escalation_enabled": True,
+                                  "independent_channel_configured": True}})
+    r1 = await run_wiring_cycle(factory, Adapter(), config,
+                                independent_channel=Notifier(), now=now)
+    r2 = await run_wiring_cycle(factory, Adapter(), config,
+                                independent_channel=Notifier(),
                                 now=now + timedelta(minutes=5))
     assert r1["reminders_sent"] == 1 and sent[0][0] == dad.id
-    assert r2["reminders_sent"] == 0  # 冷却去重
+    assert r2["reminders_sent"] == 0  # 活跃事件不重复发送
 
 
 async def test_budget_guard_transitions_and_fallback_hook(factory):

@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from typing import Any
 
+# F7 决策快照记录的提示词版本；改 SYSTEM_PROMPT 语义时同步递增
+PROMPT_VERSION = "agent-proposal-v2.0-1"
+
 SYSTEM_PROMPT = """你是家庭自动化管家，你的职责是观察家庭状态并给出建议，绝不直接控制设备。
 
 决策边界：

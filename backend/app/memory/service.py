@@ -9,7 +9,8 @@ from fastapi import HTTPException, status
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Member, MemberPreference, Space, UserFeedback, utcnow
+from app.db.models import (HabitSuppression, Member, MemberPreference,
+                           Space, UserFeedback, utcnow)
 from app.services.audit import add_audit
 
 # 值类型白名单
@@ -117,6 +118,91 @@ def _serialize_feedback(row: UserFeedback) -> dict[str, Any]:
     }
 
 
+# ---- 习惯抑制标记（V2.0 8.3：删除后防重学，可解除） ----
+
+def _serialize_suppression(row: HabitSuppression) -> dict[str, Any]:
+    return {
+        "id": row.id, "key": row.key, "scope": row.scope,
+        "member_id": row.member_id, "category": row.category,
+        "created_by": row.created_by,
+        "expires_at": row.expires_at.isoformat() if row.expires_at else None,
+        "created_at": row.created_at.isoformat() if row.created_at else None,
+    }
+
+
+async def active_suppression(session: AsyncSession, *, key: str, scope: str,
+                             member_id: int | None = None,
+                             now: datetime | None = None
+                             ) -> HabitSuppression | None:
+    """活跃抑制标记：key+scope 命中且未过期；member 层还须成员一致，
+    space/home/global 层不分成员（删的是全屋习惯）。"""
+    current = now or utcnow()
+    rows = (await session.scalars(
+        select(HabitSuppression).where(
+            HabitSuppression.key == key,
+            HabitSuppression.scope == scope))).all()
+    for row in rows:
+        if row.expires_at is not None and row.expires_at <= current:
+            continue
+        if scope == "member" and member_id is not None \
+                and row.member_id != member_id:
+            continue
+        return row
+    return None
+
+
+async def write_suppression(session: AsyncSession, *, key: str, scope: str,
+                            member_id: int | None, category: str = "",
+                            created_by: int | None = None,
+                            expires_at: datetime | None = None
+                            ) -> HabitSuppression:
+    existing = await session.scalar(
+        select(HabitSuppression).where(
+            HabitSuppression.key == key, HabitSuppression.scope == scope,
+            HabitSuppression.member_id == member_id))
+    if existing is not None:
+        existing.category = category or existing.category
+        existing.created_by = created_by
+        existing.expires_at = expires_at
+        return existing
+    row = HabitSuppression(key=key, scope=scope, member_id=member_id,
+                           category=category, created_by=created_by,
+                           expires_at=expires_at)
+    session.add(row)
+    return row
+
+
+async def list_suppressions(session: AsyncSession, actor: Member
+                            ) -> list[dict[str, Any]]:
+    rows = (await session.scalars(
+        select(HabitSuppression).order_by(HabitSuppression.id))).all()
+    if actor.role != "admin":
+        rows = [r for r in rows if r.member_id == actor.id
+                or r.scope in ("space", "home", "global")]
+    return [_serialize_suppression(r) for r in rows]
+
+
+async def release_suppression(session: AsyncSession, actor: Member,
+                              suppression_id: int, *, ip: str = ""
+                              ) -> dict[str, Any]:
+    """解除抑制标记（本人或管理员；空间/家庭层管理员或创建者）。解除后可重学。"""
+    row = await session.get(HabitSuppression, suppression_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "suppression not found")
+    if actor.role != "admin" and row.member_id != actor.id \
+            and row.created_by != actor.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只能解除自己的抑制标记")
+    snapshot = _serialize_suppression(row)
+    await session.delete(row)
+    add_audit(session, member_id=actor.id,
+              action="memory.suppression_released",
+              target=f"suppression:{suppression_id}",
+              detail={"key": snapshot["key"], "scope": snapshot["scope"]},
+              ip=ip)
+    await session.commit()
+    return {"released": True, "suppression": snapshot}
+
+
 class MemoryService:
     """结构化长期记忆：成员偏好与反馈，只经 API 读写，不落向量库。"""
 
@@ -157,6 +243,17 @@ class MemoryService:
         if not (0.0 <= confidence <= 1.0):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "confidence 需在 0~1")
         _validate_value(value_type, value_json)
+
+        # 8.3 抑制标记：非手动学习写入命中标记跳过防重学；
+        # 手动重新添加视为显式解除标记。
+        suppression = await active_suppression(
+            self._session, key=key, scope=scope, member_id=member_id)
+        if suppression is not None:
+            if source != "manual":
+                return {"suppressed": True, "key": key, "scope": scope,
+                        "suppression_id": suppression.id}
+            await self._session.delete(suppression)
+            await self._session.flush()
 
         row = await self._session.scalar(
             select(MemberPreference).where(
@@ -255,6 +352,10 @@ class MemoryService:
 
     async def delete_preference(self, member_id: int, pref_id: int) -> None:
         row = await self._require_preference(member_id, pref_id)
+        await write_suppression(
+            self._session, key=row.key, scope=row.scope,
+            member_id=row.member_id, category=row.category,
+            created_by=member_id)
         await self._session.delete(row)
         await self._session.commit()
 
@@ -301,6 +402,11 @@ class MemoryService:
         )
         await self._session.execute(delete(MemberPreference).where(*pref_filters))
         await self._session.execute(delete(UserFeedback).where(*feedback_filters))
+        suppression_filters = ([] if target_member_id is None
+                               else [HabitSuppression.member_id
+                                     == target_member_id])
+        await self._session.execute(
+            delete(HabitSuppression).where(*suppression_filters))
         add_audit(
             self._session,
             member_id=actor.id,
@@ -395,7 +501,10 @@ def _load_profile_meta(row: MemberPreference) -> dict[str, Any]:
             meta = json.loads(row.value_json)
         except (ValueError, TypeError):
             meta = None
-        if isinstance(meta, dict) and ("samples" in meta or "season_values" in meta):
+        if isinstance(meta, dict) and (
+            "samples" in meta or "season_values" in meta
+            or "season_samples" in meta or "season_last_seen" in meta
+        ):
             return meta
     # 向后兼容：旧行只有 value 字符串，作为一个历史样本
     return {"samples": [row.value] if row.value else [], "season_samples": {},
@@ -461,13 +570,20 @@ async def record_space_observation(
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "无成员可承载空间画像")
 
     key = _space_key(space_id, time_bucket, dimension)
+    suppression = await active_suppression(session, key=key, scope="space")
+    if suppression is not None:
+        # 8.3：被删除的空间习惯不重学（解除标记后恢复）
+        return {"suppressed": True, "key": key, "space_id": space_id,
+                "time_bucket": time_bucket, "dimension": dimension,
+                "suppression_id": suppression.id}
     row = await session.scalar(
         select(MemberPreference).where(
             MemberPreference.scope == "space", MemberPreference.key == key
         )
     )
     if row is None:
-        meta: dict[str, Any] = {"samples": [], "season_samples": {}, "season_values": {}}
+        meta: dict[str, Any] = {"samples": [], "season_samples": {}, "season_values": {},
+                                "evidence_days": [current.date().isoformat()]}
         row = MemberPreference(
             member_id=owner_id,
             key=key,
@@ -483,7 +599,13 @@ async def record_space_observation(
         meta = _load_profile_meta(row)
         row.source = source
         row.category = SPACE_DIMENSION_CATEGORIES[dimension]
-        row.evidence_count = (row.evidence_count or 0) + 1
+        # M0/F1：同一空间/时段/维度每个自然日最多计 1 条证据（V2.0 3.2）
+        evidence_days = list(meta.get("evidence_days") or [])
+        today = current.date().isoformat()
+        if today not in evidence_days:
+            row.evidence_count = (row.evidence_count or 0) + 1
+            evidence_days.append(today)
+            meta["evidence_days"] = evidence_days[-90:]
         row.updated_at = current
     samples = list(meta.get("samples") or [])
     samples.append(value)
@@ -494,6 +616,10 @@ async def record_space_observation(
     season_values = dict(meta.get("season_values") or {})
     season_values[season] = value
     meta["season_values"] = season_values
+    # F8：逐季记录最近出现日期，衰减只在当季累计未出现天数
+    season_last_seen = dict(meta.get("season_last_seen") or {})
+    season_last_seen[season] = current.date().isoformat()
+    meta["season_last_seen"] = season_last_seen
     row.value_json = json.dumps(meta, ensure_ascii=False)
     row.value, value_season, sample_count = _aggregated_value(dimension, meta, season, value)
     await session.commit()
@@ -569,33 +695,90 @@ async def get_space_profile(
     return profile
 
 
+def _marked_seasons(meta: dict[str, Any]) -> set[str]:
+    marked: set[str] = set()
+    for field in ("season_samples", "season_values", "season_last_seen"):
+        values = meta.get(field)
+        if isinstance(values, dict):
+            marked |= {s for s in values if s in VALID_SEASONS}
+    return marked
+
+
+def _in_season_unseen_days(
+    meta: dict[str, Any], season: str, fallback: datetime, now: datetime
+) -> int:
+    """当季累计未出现天数：只数 (最近出现日, 今天] 中属于当季的日历日。
+
+    最近出现日优先取逐季记录 season_last_seen（F8 起写入），存量行回退
+    updated_at。非当季的日子不计数，换季偏好不会在淡季被衰减清掉。
+    """
+    last_seen = fallback.date()
+    raw = (meta.get("season_last_seen") or {}).get(season)
+    if isinstance(raw, str):
+        try:
+            last_seen = datetime.fromisoformat(raw).date()
+        except ValueError:
+            pass
+    today = now.date()
+    if today <= last_seen:
+        return 0
+    # 按月整段计数，避免逐日循环（跨年长间隔也只需遍历月份）
+    days = 0
+    cursor = last_seen + timedelta(days=1)
+    while cursor <= today:
+        if cursor.month == 12:
+            month_end = cursor.replace(day=31)
+        else:
+            month_end = cursor.replace(month=cursor.month + 1, day=1) - timedelta(days=1)
+        segment_end = min(month_end, today)
+        if season_for(cursor.month) == season:
+            days += (segment_end - cursor).days + 1
+        cursor = segment_end + timedelta(days=1)
+    return days
+
+
 async def decay_space_profiles(
     session: AsyncSession,
     now: datetime | None = None,
 ) -> dict[str, int]:
-    """画像衰减：30 天未更新证据减半，90 天未更新且证据<=1 删除。
+    """画像衰减：30 天未出现证据减半，90 天未出现且证据<=1 删除。
 
-    衰减不刷新 updated_at，否则条目永远到不了 90 天删除线。只提供函数，不挂定时任务。
+    F8 季节衰减：带季节标记的样本只在当季累计未出现天数（见
+    _in_season_unseen_days），非当季冻结——不减半、不删除；无季节标记
+    的存量行保持原行为（按 updated_at 日历天数）。
+    衰减不刷新 updated_at，否则条目永远到不了 90 天删除线。
     """
     now = now or utcnow()
+    current_season = season_for(now.month)
     rows = (
         await session.scalars(
             select(MemberPreference).where(MemberPreference.scope == "space")
         )
     ).all()
-    decayed = deleted = 0
+    decayed = deleted = frozen = 0
     for row in rows:
         if row.updated_at is None:
             continue
-        age = now - row.updated_at
-        if age >= timedelta(days=90) and (row.evidence_count or 0) <= 1:
+        meta = _load_profile_meta(row)
+        marked = _marked_seasons(meta)
+        if marked:
+            if current_season not in marked:
+                frozen += 1
+                continue
+            unseen_days = _in_season_unseen_days(
+                meta, current_season, row.updated_at, now
+            )
+        else:
+            unseen_days = (now - row.updated_at).days
+        if unseen_days >= 90 and (row.evidence_count or 0) <= 1:
             await session.delete(row)
             deleted += 1
-        elif age >= timedelta(days=30) and (row.evidence_count or 0) > 0:
+        elif unseen_days >= 30 and (row.evidence_count or 0) > 0:
             row.evidence_count = (row.evidence_count or 0) // 2
             decayed += 1
     await session.commit()
-    return {"scanned": len(rows), "decayed": decayed, "deleted": deleted}
+    return {"scanned": len(rows), "decayed": decayed, "deleted": deleted,
+            "frozen": frozen}
 
 
 async def run_periodic_decay(session_factory, *, interval_seconds: float = 86400.0,
@@ -706,20 +889,25 @@ async def habits_overview(session: AsyncSession, actor: Member) -> dict[str, Any
         "total_habits": len(rows),
         "habits": [_serialize_preference(row) for row in rows],
         "spaces": space_profiles,
+        "suppressions": await list_suppressions(session, actor),
     }
 
 
 async def delete_habit(
     session: AsyncSession, actor: Member, pref_id: int, *, ip: str = ""
 ) -> dict[str, Any]:
-    """删除单条习惯：本人或管理员可删，删除写审计（memory.habit_delete）。"""
+    """删除单条习惯：本人或管理员可删，写审计并落抑制标记防重学（8.3）。"""
     row = await session.get(MemberPreference, pref_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "habit not found")
     if actor.role != "admin" and row.member_id != actor.id:
         raise HTTPException(status.HTTP_403_FORBIDDEN, "只能删除自己的习惯")
     snapshot = _serialize_preference(row)
+    suppression = await write_suppression(
+        session, key=row.key, scope=row.scope, member_id=row.member_id,
+        category=row.category, created_by=actor.id)
     await session.delete(row)
+    await session.flush()
     add_audit(
         session,
         member_id=actor.id,
@@ -729,5 +917,7 @@ async def delete_habit(
                 "category": snapshot["category"], "owner_member_id": snapshot["member_id"]},
         ip=ip,
     )
+    suppression_snapshot = _serialize_suppression(suppression)
     await session.commit()
-    return {"deleted": True, "habit": snapshot}
+    return {"deleted": True, "habit": snapshot,
+            "suppression": suppression_snapshot}

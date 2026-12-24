@@ -25,11 +25,14 @@ class EventPipeline:
     """白名单 → 有效性 → 去重 → 防抖 → 风暴限流 → 标准化 → 总线。"""
 
     def __init__(
-        self, config: ConfigService, registry: RegistryCache, bus: EventBus
+        self, config: ConfigService, registry: RegistryCache, bus: EventBus,
+        session_factory=None,
     ) -> None:
         self._config = config
         self._registry = registry
         self._bus = bus
+        # 手动改回检测需查已执行提案；未注入时不检测（旧行为不变）
+        self._session_factory = session_factory
         self._dedupe = DedupeFilter()
         self._storm = StormLimiter()
         self._debouncer = Debouncer(self._window_for, self._flush)
@@ -87,6 +90,7 @@ class EventPipeline:
                 window_id=window_id,
                 dropped_count=dropped,
                 suppressed_count=decision.suppressed_count,
+                agent_ha_user_id=str((self._config.global_settings().get('m0') or {}).get('agent_ha_user_id') or ''),
             )
             self.counters["storm_emitted"] += 1
         else:
@@ -96,8 +100,33 @@ class EventPipeline:
                 now=now,
                 window_id=window_id,
                 dropped_count=dropped,
+                agent_ha_user_id=str((self._config.global_settings().get('m0') or {}).get('agent_ha_user_id') or ''),
             )
             self.counters[f"emitted_{event.event_type}"] += 1
+        # M0/F6：应急实体状态置位/清除禁动清单
+        from app.agent.emergency import detect_emergency, set_emergency
+
+        detected = detect_emergency(
+            event.entity_id, (raw.new_state or {}).get("attributes"), event.new_state)
+        if detected is not None:
+            set_emergency(*detected)
+        # 隐式负反馈：执行后 10 分钟内 origin=human 的反向操作（失败隔离）
+        if self._session_factory is not None:
+            try:
+                from app.events.manual_revert import detect_manual_revert
+
+                async with self._session_factory() as session:
+                    hit = await detect_manual_revert(
+                        session, entity_id=event.entity_id,
+                        origin=event.origin, old_state=event.old_state,
+                        new_state=event.new_state,
+                        attributes=(raw.new_state or {}).get("attributes"),
+                        occurred_at=event.occurred_at or now)
+                if hit is not None:
+                    self.counters["manual_revert_detected"] += 1
+            except Exception:  # noqa: BLE001 - 检测失败不阻塞事件主流程
+                logger.exception("events.manual_revert_failed",
+                                 entity_id=event.entity_id)
         await self._bus.publish(event)
         logger.debug(
             "events.published",

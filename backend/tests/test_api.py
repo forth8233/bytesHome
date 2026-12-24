@@ -56,6 +56,7 @@ def test_light_config_masks_key(client, auth_headers) -> None:
             "model_name": "deepseek-chat",
             "api_base": "https://api.deepseek.com/v1",
             "api_key": "sk-secret-value",
+            "online_model_enabled": True,  # D5 显式开启在线模型
         },
         headers=auth_headers,
     )
@@ -78,6 +79,7 @@ def test_fallback_inherits_key_from_same_provider(client, auth_headers) -> None:
             "api_key": "sk-primary-key",
             "fallback_provider": "deepseek",
             "fallback_model": "deepseek-v4-pro",
+            "online_model_enabled": True,
         },
         headers=auth_headers,
     )
@@ -96,6 +98,7 @@ def test_fallback_does_not_inherit_key_across_providers(client, auth_headers) ->
             "api_key": "sk-primary-key",
             "fallback_provider": "minimax",
             "fallback_model": "abab6.5s-chat",
+            "online_model_enabled": True,
         },
         headers=auth_headers,
     )

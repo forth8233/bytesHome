@@ -32,6 +32,7 @@ from app.db.models import (
 )
 from app.llm.dsml import parse_dsml_decision
 from app.services.audit import add_audit
+from app.services.cost import resolve_slow_path_settings
 
 logger = structlog.get_logger(__name__)
 
@@ -317,12 +318,22 @@ class ChatService:
         action_performed = False
         llm_down = False
 
+        # 预算超限且配 fallback 才切备用模型；否则 None 保持 primary
+        slow_settings = None
+        try:
+            async with self._session_factory() as _session:
+                slow_settings = await resolve_slow_path_settings(
+                    _session, self._config)
+        except Exception:  # noqa: BLE001 - 选模型失败不阻塞对话
+            logger.exception("chat.slow_path_settings_failed")
         for round_index in range(1, MAX_ROUNDS + 1):
+            extra = {"settings": slow_settings} if slow_settings else {}
             result = await self._client.structured_with_fallback(
                 messages,
                 ChatDecision,
                 schema_name="chat_decision",
                 temperature=0.3,
+                **extra,
             )
             await self._write_trace(result, session_id, round_index)
 

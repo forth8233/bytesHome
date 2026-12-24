@@ -5,7 +5,7 @@ from fastapi import APIRouter, Query, Request
 from sqlalchemy import func, select
 
 from app.api.deps import AdminUser, ConfigDep, CurrentUser, DbSession
-from app.db.models import Proposal, ReasoningTrace, utcnow
+from app.db.models import AuditLog, Proposal, ReasoningTrace, utcnow
 from app.services.cost import aggregate_usage, check_budget
 
 router = APIRouter(prefix="/api", tags=["stats"])
@@ -76,6 +76,18 @@ async def cost_stats(
         "budget": await check_budget(session, day=end_day),
     }
 
+@router.get("/stats/reminders")
+async def reminder_stats(
+    user: CurrentUser,
+    session: DbSession,
+    days: int = Query(28, ge=1, le=90),
+) -> dict[str, Any]:
+    """M4 准出数据：每人每日主动提醒（不含安全）中位数与 ≤3 判定。"""
+    from app.agent.suppression import reminder_median_stats
+
+    return await reminder_median_stats(session, days=days)
+
+
 @router.get("/stats/fastpath")
 async def fastpath_stats(user: CurrentUser, request: Request) -> dict[str, Any]:
     engine = getattr(request.app.state, "fast_path", None)
@@ -138,4 +150,107 @@ async def list_traces(
         "total": int(total or 0),
         "page": page,
         "page_size": page_size,
+    }
+
+
+def _group_stats(proposals: list[Proposal],
+                 manual_reverted_by_proposal: dict[int, int]) -> dict[str, Any]:
+    """采纳率（人工采纳/(人工采纳+人工拒绝)，超时不算采纳 F2）与
+    无响应率（超时/已送达，9.2）等分组指标。"""
+    import json as _json
+
+    total = len(proposals)
+    adopted = sum(1 for p in proposals
+                  if p.status in ("approved", "executed")
+                  and (p.decision_source or "") in ("human", ""))
+    rejected = sum(1 for p in proposals if p.status == "rejected")
+    timed_out = sum(1 for p in proposals
+                    if p.status == "timeout"
+                    or (p.decision_source or "") == "timeout")
+    delivered = sum(1 for p in proposals if p.notify_delivered)
+    undone = 0
+    for p in proposals:
+        try:
+            result = _json.loads(p.execution_result or "{}")
+        except (ValueError, TypeError):
+            result = {}
+        if isinstance(result, dict) and result.get("undone"):
+            undone += 1
+    manual = sum(manual_reverted_by_proposal.get(p.id, 0) for p in proposals)
+    decided = adopted + rejected
+    return {
+        "total": total, "adopted": adopted, "rejected": rejected,
+        "timeout": timed_out, "delivered": delivered,
+        "adoption_rate": round(adopted / decided, 4) if decided else None,
+        "no_response_rate": round(timed_out / delivered, 4)
+        if delivered else None,
+        "undone": undone, "manual_reverted": manual,
+    }
+
+
+@router.get("/stats/grouped")
+async def grouped_stats(user: CurrentUser, session: DbSession,
+                        days: int = Query(28, ge=1, le=180)) -> dict[str, Any]:
+    """统计页分组数据（V2.0 11 分级统计查询；权限同 /api/stats）：
+    提案按 grade/场景的采纳率、无响应率，及安全通知送达率。"""
+    import json as _json
+
+    from app.events.manual_revert import proposal_scene_key
+
+    since = utcnow() - timedelta(days=days)
+    proposals = list((await session.scalars(
+        select(Proposal).where(Proposal.created_at >= since)
+        .order_by(Proposal.created_at))).all())
+
+    manual_by_proposal: dict[int, int] = {}
+    audits = (await session.scalars(
+        select(AuditLog).where(
+            AuditLog.action.like("%.manual_reverted"),
+            AuditLog.created_at >= since))).all()
+    for audit in audits:
+        try:
+            detail = _json.loads(audit.detail_json or "{}")
+        except (ValueError, TypeError):
+            detail = {}
+        pid = detail.get("proposal_id") if isinstance(detail, dict) else None
+        if isinstance(pid, int):
+            manual_by_proposal[pid] = manual_by_proposal.get(pid, 0) + 1
+
+    by_grade: dict[str, list[Proposal]] = {}
+    by_scene: dict[str, list[Proposal]] = {}
+    for proposal in proposals:
+        by_grade.setdefault(proposal.grade or "L2b", []).append(proposal)
+        by_scene.setdefault(proposal_scene_key(proposal), []).append(proposal)
+
+    # 安全送达率：care.lifecycle 最新状态中 attempts 有 delivered 的事件占比
+    care_rows = (await session.scalars(
+        select(AuditLog).where(AuditLog.action == "care.lifecycle",
+                               AuditLog.created_at >= since)
+        .order_by(AuditLog.id))).all()
+    latest: dict[str, dict[str, Any]] = {}
+    for row in care_rows:
+        try:
+            state = _json.loads(row.detail_json or "{}").get("state")
+        except (ValueError, TypeError):
+            state = None
+        if isinstance(state, dict):
+            latest[row.target] = state
+    safety_total = len(latest)
+    safety_delivered = sum(
+        1 for state in latest.values()
+        if any(a.get("delivered") for a in state.get("attempts") or []
+               if isinstance(a, dict)))
+    return {
+        "days": days,
+        "overall": _group_stats(proposals, manual_by_proposal),
+        "by_grade": {k: _group_stats(v, manual_by_proposal)
+                     for k, v in sorted(by_grade.items())},
+        "by_scene": {k: _group_stats(v, manual_by_proposal)
+                     for k, v in sorted(by_scene.items())},
+        "safety": {
+            "events": safety_total, "delivered": safety_delivered,
+            "delivery_rate": round(safety_delivered / safety_total, 4)
+            if safety_total else None,
+            "definition": "成功送达/已被系统接收的安全事件（care 生命周期）",
+        },
     }

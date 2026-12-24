@@ -199,8 +199,11 @@ class LLMClient:
         schema_name: str = "result",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        settings: dict[str, Any] | None = None,
     ) -> LLMResult:
-        primary = self._config.llm_settings("primary")
+        # settings 由调用方经 slow_path_settings_hook 选定（预算超限切备用）；
+        # None 时行为不变：primary 优先、失败再 fallback。
+        primary = settings or self._config.llm_settings("primary")
         result = await self.structured(
             messages,
             model_cls,
@@ -239,7 +242,11 @@ class LLMClient:
             result = retry
 
         fallback = self._config.llm_settings("fallback")
-        if fallback.get("provider") and fallback.get("model_name"):
+        already_fallback = bool(settings) and (
+            fallback.get("provider") == primary.get("provider")
+            and fallback.get("model_name") == primary.get("model_name"))
+        if not already_fallback and fallback.get("provider") \
+                and fallback.get("model_name"):
             fb = await self.structured(
                 messages,
                 model_cls,

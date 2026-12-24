@@ -23,9 +23,20 @@ _RANK_GRADE = {rank: grade for grade, rank in _GRADE_RANK.items()}
 
 PROTECTED_ROOM_TYPES = {"elderly", "child"}
 
+# F7 决策快照记录的分级阈值版本；改 decide_grade 门槛/硬规则时同步递增
+THRESHOLD_VERSION = "grading-v2.0-7.1-1"
+
 
 def _cap(grade: str, ceiling: str) -> str:
     return _RANK_GRADE[max(_GRADE_RANK[grade], _GRADE_RANK[ceiling])]
+
+
+def confidence_from_feedback(adopted: int, rejected: int, undone: int = 0) -> float:
+    """V2.0 7.1：p=(采纳+1)/(采纳+拒绝+撤销+2)，只计人的明确反馈。
+
+    零反馈 p=0.5 但样本不足，decide_grade 凭 feedback_count 拦到 L2b。
+    """
+    return (adopted + 1) / (adopted + rejected + undone + 2)
 
 
 def decide_grade(
@@ -36,6 +47,10 @@ def decide_grade(
     action_kind: str = "adjust",
     overrides_manual: bool = False,
     explicit: bool = False,
+    feedback_count: int | None = None,
+    readiness: str | None = None,
+    signals_fresh: bool = True,
+    l1_enabled: bool = True,
 ) -> dict[str, Any]:
     """confidence 0~1（用户会授权的概率）；action_cost: low/high。
 
@@ -58,6 +73,21 @@ def decide_grade(
         grade = "L2a"
         reasons.append("中置信低代价默认执行可撤销")
 
+    # M0/F4 冷启动门槛（V2.0 7.1）：样本不足不进默认执行
+    if feedback_count is not None and feedback_count < 3 and grade in ("L1", "L2a"):
+        grade = "L2b"
+        reasons.append("人的反馈不足 3 次，冷启动只确认")
+    if grade == "L1" and readiness is not None and readiness != "auto":
+        grade = "L2a" if (feedback_count is None or feedback_count >= 3) else "L2b"
+        reasons.append("readiness 未达 auto，不进 L1")
+    if not signals_fresh and grade in ("L1", "L2a", "L2b"):
+        grade = _cap(grade, "L2b") if grade != "L1" else "L2a"
+        if feedback_count is not None and feedback_count < 3:
+            grade = "L2b"
+        reasons.append("情境信号缺失或不新鲜，降一级")
+    if grade == "L1" and not l1_enabled:
+        grade = "L2b"
+        reasons.append("M0 期间 L1 关闭")
     if room_type in PROTECTED_ROOM_TYPES:
         capped = _cap(grade, "L2a")
         if capped != grade:
@@ -92,11 +122,13 @@ def suggest_grade_adjustment(
 ) -> dict[str, Any]:
     """升降档建议：连续采纳 5 次升一档，连续拒绝/撤销 3 次降一档。
 
-    recent_decisions 按时间从旧到新，取值 approved/rejected/undone。
+    recent_decisions 按时间从旧到新，取值 approved/rejected/undone/timeout。
+    M0/F2：timeout（沉默）不计采纳、不喂升档，直接剔除。
     只返回建议，不修改任何存量提案；L3 不再降，L1 不再升。
     """
     if current_grade not in _GRADE_RANK:
         raise ValueError(f"未知 grade: {current_grade}")
+    recent_decisions = [d for d in recent_decisions if d != "timeout"]
     streak_kind: str | None = None
     streak = 0
     for decision in reversed(recent_decisions):
@@ -121,4 +153,55 @@ def suggest_grade_adjustment(
         "changed": suggested != current_grade,
         "streak": streak,
         "reason": reason,
+    }
+
+
+# ---------- M3 L1 评估门槛（V2.0 14.2：≥60 次执行且撤销率 <5% 才建议开） ----------
+
+L1_MIN_EXECUTIONS = 60
+L1_MAX_UNDO_RATE = 0.05
+
+
+def l1_eligibility_from_counts(
+    executed: int,
+    undone: int = 0,
+    manual_reverted: int = 0,
+    *,
+    scene_key: str | None = None,
+    m0_l1_enabled: bool = False,
+) -> dict[str, Any]:
+    """按场景统计的 L1 资格判定：只建议、不自动开。
+
+    executed 为该场景已执行条目数；undone 为一键撤销数；
+    manual_reverted 为执行后被手动改回数。两者合计为「撤销」分子。
+    达标（executed>=60 且撤销率<5%）只返回 recommend_open=True，
+    M0 L1 开关保持原状（m0_l1_enabled 原样回显，绝不自动打开）。
+    """
+    executed = max(0, int(executed))
+    undone = max(0, int(undone))
+    manual_reverted = max(0, int(manual_reverted))
+    negative = undone + manual_reverted
+    undo_rate = (negative / executed) if executed else None
+    eligible = executed >= L1_MIN_EXECUTIONS and undo_rate is not None \
+        and undo_rate < L1_MAX_UNDO_RATE
+    reasons: list[str] = []
+    if executed < L1_MIN_EXECUTIONS:
+        reasons.append(f"执行 {executed} 次，未达 {L1_MIN_EXECUTIONS} 次门槛")
+    if undo_rate is not None and undo_rate >= L1_MAX_UNDO_RATE:
+        reasons.append(f"撤销率 {undo_rate:.1%}，未低于 {L1_MAX_UNDO_RATE:.0%}")
+    if eligible:
+        reasons.append("达标，建议人工评估打开 L1（不自动开）")
+    return {
+        "scene_key": scene_key,
+        "executed": executed,
+        "undone": undone,
+        "manual_reverted": manual_reverted,
+        "undo_rate": round(undo_rate, 4) if undo_rate is not None else None,
+        "eligible": eligible,
+        "recommend_open": eligible,
+        "auto_open": False,
+        "m0_l1_enabled": bool(m0_l1_enabled),
+        "min_executions": L1_MIN_EXECUTIONS,
+        "max_undo_rate": L1_MAX_UNDO_RATE,
+        "reasons": reasons,
     }

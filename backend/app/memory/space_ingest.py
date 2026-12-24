@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import Space, utcnow
 from app.events.models import ProcessedEvent
+from app.memory.origin import should_learn
 from app.memory.service import record_space_observation
 
 logger = structlog.get_logger(__name__)
@@ -136,8 +137,15 @@ async def ingest_state_change(
     area_id: str | None = None,
     area_name: str | None = None,
     tz: tzinfo | None = None,
+    origin: str = "human_physical",
 ) -> list[dict[str, Any]]:
-    """记录一次状态变化对应的空间观察；映射不到时返回空列表且不报错。"""
+    """记录一次状态变化对应的空间观察；映射不到时返回空列表且不报错。
+
+    M0/F1：只有归因为人的变化才学习；agent/ha_automation/unknown 不计证据。
+    直接调用默认 human_physical（调用方确知为手动）；事件链路传真实 origin。
+    """
+    if not should_learn(origin):
+        return []
     observations = observations_for_state(entity_id, new_state, attrs)
     if not observations:
         return []
@@ -147,11 +155,11 @@ async def ingest_state_change(
     bucket = time_bucket_for(now or utcnow(), tz=tz)
     recorded: list[dict[str, Any]] = []
     for dimension, value in observations:
-        recorded.append(
-            await record_space_observation(
-                session, space.id, bucket, dimension, value, source="rule"
-            )
+        result = await record_space_observation(
+            session, space.id, bucket, dimension, value, source="rule"
         )
+        if not result.get("suppressed"):  # 8.3 抑制标记命中不计学习
+            recorded.append(result)
     return recorded
 
 
@@ -204,6 +212,7 @@ class SpaceMemorySink:
                 event.occurred_at or event.processed_at,
                 area_id=event.area_id,
                 area_name=area_name,
+                origin=getattr(event, "origin", "unknown"),
             )
         if recorded:
             self.recorded += len(recorded)

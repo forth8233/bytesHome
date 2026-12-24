@@ -17,6 +17,7 @@ class RawEvent:
     old_state: dict[str, Any] | None
     new_state: dict[str, Any] | None
     occurred_at: datetime | None = None
+    context: dict[str, Any] = field(default_factory=dict)
 
     @property
     def domain(self) -> str:
@@ -42,3 +43,4 @@ class ProcessedEvent:
     window_id: str | None = None
     dropped_count: int = 0
     suppressed_count: int = 0
+    origin: str = "unknown"

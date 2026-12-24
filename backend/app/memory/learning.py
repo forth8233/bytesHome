@@ -15,15 +15,21 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.grading import suggest_grade_adjustment
-from app.db.models import AuditLog, MemberPreference, Proposal, utcnow
+from app.db.models import AuditLog, Member, MemberPreference, Proposal, utcnow
+from app.services.audit import add_audit
 from app.services.cost import aggregate_usage
 
-# 手动改回类审计 action（隐式负反馈）；现有代码尚无写入方，预留识别
+# 手动改回类审计 action（隐式负反馈）：事件层写入 {scene}.manual_reverted
+# （见 app/events/manual_revert.py），旧式 *.manual_revert 一并识别。
 MANUAL_REVERT_ACTIONS = (
     "proposal.manual_revert",
     "adjustment.manual_revert",
     "memory.manual_revert",
 )
+
+
+def _is_manual_revert_action(action: str) -> bool:
+    return action in MANUAL_REVERT_ACTIONS or action.endswith(".manual_reverted")
 
 
 def _loads(raw: str | None, default: Any) -> Any:
@@ -44,6 +50,8 @@ def _proposal_case(proposal: Proposal, outcome: str, at: datetime | None) -> dic
         "entity_id": proposal.entity_id,
         "grade": proposal.grade,
         "actions": _loads(proposal.actions_json, []),
+        # F7 脱敏决策快照随错例带出，供回放对比（存量提案为 {}）
+        "context": _loads(getattr(proposal, "context_json", None), {}),
         "outcome": outcome,
         "reason": proposal.reject_reason or "",
         "member_id": proposal.member_id,
@@ -91,6 +99,7 @@ async def list_replay_cases(
 
     audit_query = select(AuditLog).where(
         AuditLog.action.in_(("proposal.undone",) + MANUAL_REVERT_ACTIONS)
+        | AuditLog.action.like("%.manual_reverted")
     )
     if since is not None:
         audit_query = audit_query.where(AuditLog.created_at >= since)
@@ -98,7 +107,7 @@ async def list_replay_cases(
         await session.scalars(audit_query.order_by(AuditLog.created_at.desc()).limit(limit))
     ).all()
     for audit in audits:
-        outcome = "manual_revert" if audit.action in MANUAL_REVERT_ACTIONS else "undone"
+        outcome = "manual_revert" if _is_manual_revert_action(audit.action) else "undone"
         case_id = f"audit:{audit.id}:{outcome}"
         # 已有同提案错例时不重复沉淀
         if outcome == "undone" and audit.target.startswith("proposal:"):
@@ -108,12 +117,13 @@ async def list_replay_cases(
         cases.append({
             "case_id": case_id,
             "source": "audit",
-            "proposal_id": None,
+            "proposal_id": detail.get("proposal_id"),
             "scene": detail.get("scene") or audit.action,
             "suggestion": detail.get("suggestion", ""),
-            "entity_id": detail.get("entity_id", ""),
+            "entity_id": detail.get("entity_id") or audit.target,
             "grade": detail.get("grade", ""),
             "actions": detail.get("actions") or detail.get("reverse_actions") or [],
+            "context": detail.get("context") if isinstance(detail.get("context"), dict) else {},
             "outcome": outcome,
             "reason": detail.get("reason", ""),
             "member_id": audit.member_id,
@@ -134,6 +144,83 @@ async def export_replay_cases_json(
         ensure_ascii=False,
         indent=2,
     )
+
+
+def _decision_signature(decision: Any) -> dict[str, Any]:
+    """规范化一次决策结果用于回放对比：是否提案 + 档位 + 动作集合（与顺序无关）。"""
+    if isinstance(decision, bool):
+        return {"should_propose": decision, "grade": "", "actions": []}
+    if not isinstance(decision, dict):
+        return {"should_propose": bool(decision), "grade": "", "actions": []}
+    actions = decision.get("actions") or []
+    normalized = []
+    for action in actions:
+        if not isinstance(action, dict):
+            continue
+        normalized.append({
+            "domain": action.get("domain", ""),
+            "service": action.get("service", ""),
+            "entity_id": action.get("entity_id", ""),
+            "data": action.get("data") or {},
+        })
+    normalized.sort(key=lambda a: json.dumps(a, sort_keys=True, ensure_ascii=False))
+    should = decision.get("should_propose")
+    if should is None:
+        should = bool(normalized)
+    return {
+        "should_propose": bool(should),
+        "grade": decision.get("grade") or "",
+        "actions": normalized,
+    }
+
+
+def compare_replay(
+    cases: list[dict[str, Any]],
+    replay_fn: Callable[[dict[str, Any]], Any],
+) -> dict[str, Any]:
+    """错例回放对比（F7）：用新模型/提示词/阈值的决策函数重跑快照，只比较决策结果。
+
+    replay_fn(case) 收到含 context 快照的错例，返回决策 dict
+    （{should_propose, grade, actions}）或 bool。本函数不连接、不执行任何
+    真实设备；replay_fn 抛错只记入 errors，不中断整批对比。
+    原始决策以错例的 actions/grade 为准（当时确实提出了该提案）。
+    """
+    details: list[dict[str, Any]] = []
+    changed = errors = 0
+    for case in cases:
+        original = _decision_signature(
+            {"should_propose": True, "grade": case.get("grade"),
+             "actions": case.get("actions") or []}
+        )
+        try:
+            replayed = _decision_signature(replay_fn(case))
+        except Exception as exc:  # noqa: BLE001 - 单例失败不中断回放
+            errors += 1
+            details.append({
+                "case_id": case.get("case_id"), "outcome": case.get("outcome"),
+                "original": original, "replayed": None, "changed": None,
+                "diff_fields": [], "error": str(exc)[:200],
+            })
+            continue
+        diff_fields = [
+            field for field in ("should_propose", "grade", "actions")
+            if original[field] != replayed[field]
+        ]
+        is_changed = bool(diff_fields)
+        changed += int(is_changed)
+        details.append({
+            "case_id": case.get("case_id"), "outcome": case.get("outcome"),
+            "original": original, "replayed": replayed,
+            "changed": is_changed, "diff_fields": diff_fields, "error": None,
+        })
+    total = len(cases)
+    return {
+        "total": total,
+        "changed": changed,
+        "unchanged": total - changed - errors,
+        "errors": errors,
+        "details": details,
+    }
 
 
 async def weekly_digest(
@@ -166,16 +253,24 @@ async def weekly_digest(
             ).order_by(Proposal.created_at)
         )
     ).all()
-    adopted = sum(1 for p in proposals if p.status in ("approved", "executed"))
+    # M0/F2：采纳率=人工采纳/(人工采纳+人工拒绝)，超时/规则执行不算采纳
+    adopted = sum(1 for p in proposals
+                  if p.status in ("approved", "executed")
+                  and getattr(p, "decision_source", "") in ("human", ""))
     rejected = sum(1 for p in proposals if p.status == "rejected")
-    timed_out = sum(1 for p in proposals if p.status == "timeout")
-    decided = adopted + rejected + timed_out
+    timed_out = sum(1 for p in proposals
+                    if p.status == "timeout" or getattr(p, "decision_source", "") == "timeout")
+    decided = adopted + rejected
     adoption_rate = round(adopted / decided, 4) if decided else None
 
     # 升/降档建议：按现档分组本周决策序列（旧->新）喂 suggest_grade_adjustment
     decisions_by_grade: dict[str, list[str]] = {}
     for proposal in proposals:
-        if proposal.status in ("approved", "executed"):
+        if getattr(proposal, "decision_source", "") == "timeout":
+            decision = "timeout"  # 沉默不喂升档（suggest 内剔除）；撤销仍负反馈
+            if _loads(proposal.execution_result, {}).get("undone"):
+                decision = "undone"
+        elif proposal.status in ("approved", "executed"):
             decision = "approved"
             if _loads(proposal.execution_result, {}).get("undone"):
                 decision = "undone"
@@ -232,3 +327,66 @@ async def weekly_digest(
     if notify is not None:
         await notify(text, digest)
     return digest
+
+
+# ---------- 周报定时发送（V2.0 8.3：默认关/影子，失败不阻塞） ----------
+
+def weekly_digest_due(cfg: dict[str, Any], now: datetime) -> bool:
+    """是否到发送时刻：配置 weekday（0=周一）当天 hour:minute 之后。"""
+    try:
+        weekday = int(cfg.get("weekday", 0)) % 7
+        hour = min(23, max(0, int(cfg.get("hour", 9))))
+        minute = min(59, max(0, int(cfg.get("minute", 0))))
+    except (TypeError, ValueError):
+        weekday, hour, minute = 0, 9, 0
+    return now.weekday() == weekday and (now.hour, now.minute) >= (hour, minute)
+
+
+async def run_weekly_digest_if_due(
+    session_factory, config, *, now: datetime | None = None,
+    notify: Callable[[str, dict[str, Any]], Awaitable[Any]] | None = None,
+) -> dict[str, Any]:
+    """周期任务入口：默认关（enabled=False）直接跳过；影子开只生成+审计
+    不发送；真发送经 notify 注入（通知层），当周只发一次（审计去重）。
+    任何失败只返回 error，不抛给周期调度。"""
+    current = now or datetime.now().replace(tzinfo=None)
+    try:
+        settings = (config.global_settings() or {}) if config is not None else {}
+    except Exception:  # noqa: BLE001
+        settings = {}
+    cfg = settings.get("weekly_digest") or {}
+    if not cfg.get("enabled", False):
+        return {"status": "disabled"}
+    if not weekly_digest_due(cfg, current):
+        return {"status": "not_due"}
+    shadow = bool(cfg.get("shadow_mode", True))
+    iso = current.isocalendar()
+    target = f"weekly_digest:{iso[0]}-W{iso[1]:02d}"
+    action = "weekly_digest.shadow" if shadow else "weekly_digest.sent"
+    try:
+        async with session_factory() as session:
+            done = await session.scalar(
+                select(AuditLog.id).where(
+                    AuditLog.action.in_(
+                        ("weekly_digest.shadow", "weekly_digest.sent")),
+                    AuditLog.target == target).limit(1))
+            if done is not None:
+                return {"status": "already_done", "target": target}
+            digest = await weekly_digest(session, now=current)
+            delivered = None
+            if not shadow:
+                if notify is None:
+                    return {"status": "no_notifier", "target": target,
+                            "digest": digest}
+                delivered = bool(await notify(digest["text"], digest))
+            add_audit(session, member_id=None, action=action, target=target,
+                      detail={"text": digest["text"], "shadow": shadow,
+                              "delivered": delivered,
+                              "new_habits": digest["new_habits"],
+                              "adoption_rate":
+                                  digest["proposals"]["adoption_rate"]})
+            await session.commit()
+        return {"status": "shadow" if shadow else "sent", "target": target,
+                "delivered": delivered, "digest": digest}
+    except Exception as exc:  # noqa: BLE001 - 周报失败不阻塞周期任务
+        return {"status": "error", "target": target, "error": str(exc)[:300]}

@@ -47,7 +47,7 @@ async def test_record_create_and_accumulate(session) -> None:
     assert first["category"] == "environment"
     assert first["readiness"] == "observe"
 
-    second = await record_space_observation(session, space.id, "evening", "climate_temp", "25")
+    second = await record_space_observation(session, space.id, "evening", "climate_temp", "25", now=utcnow() + timedelta(days=1))
     assert second["id"] == first["id"]
     # climate_temp 按样本中位数聚合：[26, 25] -> 25.5
     assert second["value"] == "25.5"
@@ -72,12 +72,13 @@ async def test_record_rejects_invalid_bucket_and_dimension(session) -> None:
 
 async def test_profile_readiness_tiers(session) -> None:
     space = await _make_space(session)
-    for _ in range(2):
-        await record_space_observation(session, space.id, "morning", "curtain", "80")
-    for _ in range(4):
-        await record_space_observation(session, space.id, "evening", "light", "on")
-    for _ in range(8):
-        await record_space_observation(session, space.id, "night", "climate_mode", "sleep")
+    base = utcnow()
+    for i in range(2):
+        await record_space_observation(session, space.id, "morning", "curtain", "80", now=base + timedelta(days=i))
+    for i in range(4):
+        await record_space_observation(session, space.id, "evening", "light", "on", now=base + timedelta(days=i))
+    for i in range(8):
+        await record_space_observation(session, space.id, "night", "climate_mode", "sleep", now=base + timedelta(days=i))
 
     profile = await get_space_profile(session, space.id)
     by_dim = {p["dimension"]: p for p in profile}
@@ -95,8 +96,8 @@ async def test_decay_halves_and_deletes(session) -> None:
     space = await _make_space(session)
     now = utcnow()
     # 40 天未更新、证据 8 -> 减半为 4
-    for _ in range(8):
-        row = await record_space_observation(session, space.id, "evening", "light", "on")
+    for i in range(8):
+        row = await record_space_observation(session, space.id, "evening", "light", "on", now=now + timedelta(days=i))
     # 100 天未更新、证据 1 -> 删除
     await record_space_observation(session, space.id, "morning", "curtain", "50")
     # 新鲜条目不受影响
@@ -112,6 +113,8 @@ async def test_decay_halves_and_deletes(session) -> None:
         )
     ).all()
     for r in rows:
+        # F8：本用例验证无季节标记的原行为，剥掉观察写入的季节标记
+        r.value_json = "{}"
         if r.key.endswith(".light"):
             r.updated_at = now - timedelta(days=40)
         elif r.key.endswith(".curtain"):
@@ -119,7 +122,7 @@ async def test_decay_halves_and_deletes(session) -> None:
     await session.commit()
 
     result = await decay_space_profiles(session, now=now)
-    assert result == {"scanned": 3, "decayed": 1, "deleted": 1}
+    assert result == {"scanned": 3, "decayed": 1, "deleted": 1, "frozen": 0}
 
     profile = await get_space_profile(session, space.id)
     by_dim = {p["dimension"]: p for p in profile}

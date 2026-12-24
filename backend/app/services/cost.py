@@ -2,7 +2,8 @@
 
 数据来源：ReasoningTrace（每次 LLM 调用一行，kind 区分路径：
 proposal=主动推理、chat=慢思考对话、memory=记忆抽取，其余原样归类）。
-快路径不调 LLM，分流率用 AuditLog 的 fast_path.execute/scene 计数对比慢思考调用数。
+快路径分流率（F10）按用户请求计数：快路径完成请求数 / 全部用户请求数，
+不含主动推理，也不按 LLM 调用次数计（一次慢思考多轮调用只算一个请求）。
 
 本模块只做统计与判定，不拦截任何调用。预算超限的处置（主动降频/切小模型）
 由调用方在 reasoner/chat 入口读 check_budget 后决定，并写审计 action="budget.exceeded"。
@@ -17,7 +18,7 @@ from typing import Any
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import AuditLog, ReasoningTrace, SystemConfig, utcnow
+from app.db.models import AuditLog, ChatMessage, ReasoningTrace, SystemConfig, utcnow
 
 # kind -> 路径名；未列出的 kind 原样作为路径名
 KIND_TO_PATH = {"proposal": "proactive", "chat": "slow", "memory": "memory"}
@@ -140,38 +141,103 @@ async def aggregate_usage(
 async def fast_path_share(
     session: AsyncSession, *, start_day: date, end_day: date
 ) -> dict[str, Any]:
-    """快路径分流率 = 快路径处理数 /（快路径处理数 + 慢思考对话调用数）。"""
+    """快路径分流率（V2.0 9.2 / F10）：按用户请求计数。
+
+    share = 快路径完成的用户请求数 / 全部用户请求数。
+    主口径以 ChatMessage 为准：role=user 一条 = 一个用户请求；
+    role=assistant 且 tool_calls_json.route.route == "fast_path" 一条 =
+    一个快路径完成请求（场景执行只记一条，不与 fast_path.execute 审计重复）。
+    主动推理（kind=proposal）与一次慢思考的多轮 LLM 调用都不进分母。
+
+    窗口内无聊天记录时（存量/回放数据）回退估算：快路径请求取
+    fast_path.execute 审计数（fast_path.scene 与同请求的 execute 成对写入，
+    不重复计），慢路径请求取 kind=chat 且 input_summary.round==1 的 trace 数
+    （无 round 标记的存量 trace 每条按一个请求计），分母为两者之和。
+
+    兼容字段：fast_handled=快路径完成请求数，slow_calls=非快路径用户请求数
+    （旧版为慢思考 LLM 调用数，F10 起改为请求数），share 口径同上。
+    """
     start, _ = _day_range(start_day)
     _, end = _day_range(end_day)
-    fast = int(
+    user_requests = int(
         await session.scalar(
             select(func.count())
-            .select_from(AuditLog)
+            .select_from(ChatMessage)
             .where(
-                AuditLog.action.in_(FAST_AUDIT_ACTIONS),
-                AuditLog.created_at >= start,
-                AuditLog.created_at < end,
+                ChatMessage.role == "user",
+                ChatMessage.created_at >= start,
+                ChatMessage.created_at < end,
             )
         )
         or 0
     )
-    slow = int(
-        await session.scalar(
-            select(func.count())
-            .select_from(ReasoningTrace)
-            .where(
-                ReasoningTrace.kind == "chat",
-                ReasoningTrace.created_at >= start,
-                ReasoningTrace.created_at < end,
+    if user_requests:
+        assistant_rows = (
+            await session.scalars(
+                select(ChatMessage.tool_calls_json).where(
+                    ChatMessage.role == "assistant",
+                    ChatMessage.created_at >= start,
+                    ChatMessage.created_at < end,
+                )
             )
+        ).all()
+        fast = 0
+        for raw in assistant_rows:
+            try:
+                payload = json.loads(raw or "")
+            except (ValueError, TypeError):
+                continue
+            route = payload.get("route") if isinstance(payload, dict) else None
+            if isinstance(route, dict) and route.get("route") == "fast_path":
+                fast += 1
+        fast = min(fast, user_requests)
+        slow = user_requests - fast
+        source = "chat_message"
+    else:
+        fast = int(
+            await session.scalar(
+                select(func.count())
+                .select_from(AuditLog)
+                .where(
+                    AuditLog.action == "fast_path.execute",
+                    AuditLog.created_at >= start,
+                    AuditLog.created_at < end,
+                )
+            )
+            or 0
         )
-        or 0
-    )
-    handled = fast + slow
+        chat_traces = (
+            await session.scalars(
+                select(ReasoningTrace.input_summary).where(
+                    ReasoningTrace.kind == "chat",
+                    ReasoningTrace.created_at >= start,
+                    ReasoningTrace.created_at < end,
+                )
+            )
+        ).all()
+        slow = 0
+        for summary in chat_traces:
+            try:
+                parsed = json.loads(summary or "")
+            except (ValueError, TypeError):
+                parsed = None
+            if isinstance(parsed, dict) and "round" in parsed:
+                if parsed.get("round") == 1:
+                    slow += 1
+            else:
+                slow += 1
+        user_requests = fast + slow
+        source = "audit_trace_fallback"
     return {
         "fast_handled": fast,
         "slow_calls": slow,
-        "share": round(fast / handled, 4) if handled else 0.0,
+        "share": round(fast / user_requests, 4) if user_requests else 0.0,
+        "user_requests": user_requests,
+        "fast_requests": fast,
+        "slow_requests": slow,
+        "source": source,
+        "definition": "快路径完成用户请求数/全部用户请求数（不含主动推理与多次LLM调用）",
+        "compat_note": "fast_handled/slow_calls/share 为兼容字段；slow_calls 自 F10 起为非快路径用户请求数，不再是慢思考 LLM 调用数",
     }
 
 
@@ -257,3 +323,17 @@ def slow_path_settings_hook(config, guard_state: dict[str, Any]) -> dict[str, An
         return None
     fallback = config.llm_settings("fallback") or {}
     return fallback if fallback.get("model_name") else None
+
+
+async def resolve_slow_path_settings(session: AsyncSession, config) -> dict[str, Any] | None:
+    """chat/reasoner 选模型调用点：预算超限且配了 fallback 才返回备用
+    settings，否则 None（调用方保持 primary，无配置行为不变）。
+    判定失败按不切换处理，绝不阻塞慢路径。安全流/快路径不走这里。"""
+    try:
+        guard_state = await check_budget(session)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        return slow_path_settings_hook(config, guard_state)
+    except Exception:  # noqa: BLE001
+        return None
