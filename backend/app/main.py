@@ -26,6 +26,7 @@ from app.api.routers import (
     memories,
     proposals,
     scenes,
+    spatial,
     sse,
     stats,
     timers,
@@ -308,6 +309,7 @@ def create_app() -> FastAPI:
     application.include_router(sse.router)
     application.include_router(stats.router)
     application.include_router(household.router)
+    application.include_router(spatial.router)
 
     @application.get("/")
     async def root() -> dict[str, str]:

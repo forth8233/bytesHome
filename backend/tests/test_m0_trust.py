@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from sqlalchemy import select
@@ -88,7 +88,8 @@ async def test_t3_same_day_evidence_at_most_one(factory):
         for i in range(10):
             await ingest_state_change(
                 s, "light.living_room", "on" if i % 2 else "off", {},
-                datetime(2026, 12, 24, 19, i), origin="human_physical")
+                datetime(2026, 12, 24, 19, i), origin="human_physical",
+                tz=timezone.utc)  # 固定分桶时区，不随进程 TZ 漂移
         profile = await get_space_profile(s, space.id, "evening")
     assert profile[0]["evidence_count"] == 1
 

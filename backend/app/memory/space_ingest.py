@@ -156,7 +156,8 @@ async def ingest_state_change(
     recorded: list[dict[str, Any]] = []
     for dimension, value in observations:
         result = await record_space_observation(
-            session, space.id, bucket, dimension, value, source="rule"
+            session, space.id, bucket, dimension, value, source="rule",
+            now=now,  # 证据日/季节与分桶同用事件时间，避免回放时记到墙钟日
         )
         if not result.get("suppressed"):  # 8.3 抑制标记命中不计学习
             recorded.append(result)

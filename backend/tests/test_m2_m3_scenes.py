@@ -657,7 +657,10 @@ async def test_wiring_context_unknown_protected_and_takeover(factory):
             "person.gran": {"state": "unknown", "attributes": {}},
             "sun.sun": {"state": "below_horizon", "attributes": {}},
             "lock.front": {"state": "unlocked", "attributes": {},
-                           "last_changed": DAY.isoformat()},
+                           # 带本地时区的 aware 时间，_parse_ts 转回本地 naive 后与 DAY 对齐，
+                           # 不随进程 TZ 漂移（naive 会被按 UTC 解释再偏移）
+                           "last_changed": DAY.replace(
+                               tzinfo=datetime.now().astimezone().tzinfo).isoformat()},
         }
         ctx = await build_trigger_context(s, states, Cfg(), now=DAY)
     # 状态未知不算离家：不误判全员离家

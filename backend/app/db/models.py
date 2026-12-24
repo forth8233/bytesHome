@@ -120,7 +120,172 @@ class Space(Base):
         ForeignKey("member.id", ondelete="SET NULL"), nullable=True
     )
     entity_prefix: Mapped[str] = mapped_column(String(128), default="")
+    # V2.3 M1 静态空间模型
+    space_type: Mapped[str] = mapped_column(String(24), default="room")
+    parent_space_id: Mapped[int | None] = mapped_column(
+        ForeignKey("space.id", ondelete="SET NULL"), nullable=True, index=True)
+    aliases_json: Mapped[str] = mapped_column(Text, default="[]")
+    physical: Mapped[bool] = mapped_column(Boolean, default=True)
+    privacy_level: Mapped[str] = mapped_column(String(16), default="normal")
+    usage_type: Mapped[str] = mapped_column(String(32), default="")
+    ha_area_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    ha_floor_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    configuration_version: Mapped[int] = mapped_column(Integer, default=1)
     created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class SpaceRelation(Base):
+    """V2.3 空间关系；推断关系默认待确认，不作权限/安全依据。"""
+    __tablename__ = "space_relation"
+    __table_args__ = (UniqueConstraint("from_space_id", "to_space_id", "relation_type",
+                                       name="uq_space_relation"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    from_space_id: Mapped[int] = mapped_column(ForeignKey("space.id", ondelete="CASCADE"), index=True)
+    to_space_id: Mapped[int] = mapped_column(ForeignKey("space.id", ondelete="CASCADE"), index=True)
+    relation_type: Mapped[str] = mapped_column(String(24))  # contains/adjacent/connected/member_of
+    source: Mapped[str] = mapped_column(String(24), default="manual")
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    verified: Mapped[bool] = mapped_column(Boolean, default=False)
+    valid_from: Mapped[datetime] = _ts()
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = _ts()
+
+
+class DevicePlacement(Base):
+    """V2.3 设备位置/管理归属/控制与感知范围，分别维护。"""
+    __tablename__ = "device_placement"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(128), index=True)
+    entity_id: Mapped[str] = mapped_column(String(160), default="", index=True)
+    physical_space_id: Mapped[int | None] = mapped_column(ForeignKey("space.id", ondelete="SET NULL"), nullable=True)
+    management_space_id: Mapped[int | None] = mapped_column(ForeignKey("space.id", ondelete="SET NULL"), nullable=True)
+    control_scope_json: Mapped[str] = mapped_column(Text, default="[]")
+    observation_scope_json: Mapped[str] = mapped_column(Text, default="[]")
+    load_type: Mapped[str] = mapped_column(String(32), default="unknown")
+    placement_source: Mapped[str] = mapped_column(String(24), default="manual")
+    confidence: Mapped[float | None] = mapped_column(Float, nullable=True)
+    verified_by_user: Mapped[bool] = mapped_column(Boolean, default=False)
+    valid_from: Mapped[datetime] = _ts()
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class Capability(Base):
+    """V2.3 能力目录：设备是能力提供者，未知负载禁止主动自动控制。"""
+    __tablename__ = "capability"
+    __table_args__ = (UniqueConstraint("device_id", "capability_type", name="uq_capability_device_type"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(128), index=True)
+    entity_id: Mapped[str] = mapped_column(String(160), default="", index=True)
+    capability_type: Mapped[str] = mapped_column(String(64), index=True)
+    domain: Mapped[str] = mapped_column(String(24), default="")
+    supported_actions_json: Mapped[str] = mapped_column(Text, default="[]")
+    constraints_json: Mapped[str] = mapped_column(Text, default="{}")
+    risk_class: Mapped[str] = mapped_column(String(16), default="unknown")
+    load_type: Mapped[str] = mapped_column(String(32), default="unknown")
+    reversible: Mapped[bool] = mapped_column(Boolean, default=False)
+    requires_confirmation: Mapped[bool] = mapped_column(Boolean, default=True)
+    availability: Mapped[str] = mapped_column(String(16), default="unknown")
+    space_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class EnvironmentGoal(Base):
+    """V2.3 环境目标：显式边界；画像是学习偏好，冲突时目标优先。"""
+    __tablename__ = "environment_goal"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    space_id: Mapped[int] = mapped_column(ForeignKey("space.id", ondelete="CASCADE"), index=True)
+    domain: Mapped[str] = mapped_column(String(24), index=True)
+    metric: Mapped[str] = mapped_column(String(48))
+    target_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_min: Mapped[float | None] = mapped_column(Float, nullable=True)
+    target_max: Mapped[float | None] = mapped_column(Float, nullable=True)
+    deadband: Mapped[float] = mapped_column(Float, default=0.0)
+    priority: Mapped[int] = mapped_column(Integer, default=50)
+    applicable_activity_json: Mapped[str] = mapped_column(Text, default="[]")
+    applicable_time_windows_json: Mapped[str] = mapped_column(Text, default="[]")
+    member_scope_json: Mapped[str] = mapped_column(Text, default="[]")
+    source: Mapped[str] = mapped_column(String(32), default="explicit_user")
+    approval_status: Mapped[str] = mapped_column(String(16), default="approved")
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("member.id", ondelete="SET NULL"), nullable=True)
+    valid_from: Mapped[datetime] = _ts()
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class EnvironmentPolicy(Base):
+    """V2.3 Policy：仅用户主动创建，学习/LLM 不得创建或扩大。"""
+    __tablename__ = "environment_policy"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    created_by: Mapped[int] = mapped_column(ForeignKey("member.id", ondelete="CASCADE"), index=True)
+    source: Mapped[str] = mapped_column(String(24), default="user")
+    space_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    domains_json: Mapped[str] = mapped_column(Text, default="[]")
+    capability_types_json: Mapped[str] = mapped_column(Text, default="[]")
+    allowed_actions_json: Mapped[str] = mapped_column(Text, default="[]")
+    thresholds_json: Mapped[str] = mapped_column(Text, default="{}")
+    time_windows_json: Mapped[str] = mapped_column(Text, default="[]")
+    max_frequency_per_day: Mapped[int] = mapped_column(Integer, default=0)
+    status: Mapped[str] = mapped_column(String(16), default="active")  # active/paused/revoked/expired
+    valid_from: Mapped[datetime] = _ts()
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    version: Mapped[int] = mapped_column(Integer, default=1)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
+
+
+class SpaceMembership(Base):
+    __tablename__ = "space_membership"
+    __table_args__ = (UniqueConstraint("member_id", "space_id", "relation_type",
+                                       name="uq_space_membership"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    member_id: Mapped[int] = mapped_column(ForeignKey("member.id", ondelete="CASCADE"), index=True)
+    space_id: Mapped[int] = mapped_column(ForeignKey("space.id", ondelete="CASCADE"), index=True)
+    relation_type: Mapped[str] = mapped_column(String(24), default="regular_user")
+    access_level: Mapped[str] = mapped_column(String(16), default="view")  # none/view/control/manage
+    valid_from: Mapped[datetime] = _ts()
+    valid_to: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    consent_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = _ts()
+
+
+class ShadowAssessment(Base):
+    """V2.3 M3 影子评估记录：只算不执行，可回放。"""
+    __tablename__ = "shadow_assessment"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    space_id: Mapped[int] = mapped_column(ForeignKey("space.id", ondelete="CASCADE"), index=True)
+    domain: Mapped[str] = mapped_column(String(24), index=True)
+    metric: Mapped[str] = mapped_column(String(48), default="")
+    observed_value: Mapped[float | None] = mapped_column(Float, nullable=True)
+    gap_json: Mapped[str] = mapped_column(Text, default="{}")
+    candidates_json: Mapped[str] = mapped_column(Text, default="[]")
+    explanation: Mapped[str] = mapped_column(Text, default="")
+    matched_manual: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    created_at: Mapped[datetime] = _ts()
+
+
+class SkillRegistration(Base):
+    """V2.3 M6 Skills 注册表雏形：只提交结构化请求，统一过 ActionGuard。"""
+    __tablename__ = "skill_registration"
+    __table_args__ = (UniqueConstraint("skill_key", name="uq_skill_key"),)
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    skill_key: Mapped[str] = mapped_column(String(64))
+    name: Mapped[str] = mapped_column(String(128), default="")
+    version: Mapped[str] = mapped_column(String(32), default="0.1.0")
+    permissions_json: Mapped[str] = mapped_column(Text, default="[]")
+    domains_json: Mapped[str] = mapped_column(Text, default="[]")
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    created_by: Mapped[int | None] = mapped_column(ForeignKey("member.id", ondelete="SET NULL"), nullable=True)
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = _ts()
 
 
 class FamilyEvent(Base):

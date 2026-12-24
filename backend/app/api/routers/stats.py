@@ -254,3 +254,19 @@ async def grouped_stats(user: CurrentUser, session: DbSession,
             "definition": "成功送达/已被系统接收的安全事件（care 生命周期）",
         },
     }
+
+
+@router.get("/stats/weekly")
+async def weekly_stats(user: CurrentUser, session: DbSession) -> dict[str, Any]:
+    """周报摘要（只生成不发送）。"""
+    from app.memory.learning import weekly_digest
+
+    return await weekly_digest(session)
+
+
+@router.get("/stats/shadow")
+async def shadow_stats_endpoint(user: CurrentUser, session: DbSession) -> dict[str, Any]:
+    """影子评估吻合度（全屋）。"""
+    from app import spatial
+
+    return await spatial.shadow_stats(session)
