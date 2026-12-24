@@ -10,7 +10,8 @@ import structlog
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db.models import Proposal, UserFeedback
+from app.db.models import Member, Proposal, UserFeedback
+from app.services.audit import add_audit
 
 logger = structlog.get_logger(__name__)
 
@@ -60,6 +61,8 @@ def serialize(proposal: Proposal) -> dict[str, Any]:
         "source": proposal.source,
         "risk_level": proposal.risk_level,
         "risk_source": proposal.risk_source,
+        "grade": proposal.grade,
+        "timeout_default": proposal.timeout_default,
         "thought": proposal.thought,
         "suggestion": proposal.suggestion,
         "actions": _loads(proposal.actions_json),
@@ -88,6 +91,80 @@ def _loads(value: str | None, *, raw: bool = False) -> Any:
     except (ValueError, TypeError):
         return value if raw else []
 
+
+async def process_expired_proposals(
+    session: AsyncSession, now: datetime | None = None
+) -> dict[str, Any]:
+    """推进过期 pending 提案，不直接执行设备动作。
+
+    仅 grade=L2a 且 timeout_default=execute 的提案复用 approved 状态，
+    表示已按超时默认授权、等待后续 ActionGuard 执行路径处理；其余转 timeout。
+    每条状态迁移用 CAS 防并发重复处理，并与审计同事务提交。
+    """
+    current = now or _utcnow()
+    if current.tzinfo is not None:
+        current = current.astimezone(timezone.utc).replace(tzinfo=None)
+    rows = list(
+        (
+            await session.execute(
+                select(Proposal.id, Proposal.grade, Proposal.timeout_default, Proposal.member_id)
+                .where(Proposal.status == "pending", Proposal.expire_at < current)
+                .order_by(Proposal.expire_at, Proposal.id)
+            )
+        ).all()
+    )
+    auto_approved_ids: list[int] = []
+    timed_out_ids: list[int] = []
+    for proposal_id, grade, timeout_default, member_id in rows:
+        auto_execute = grade == "L2a" and timeout_default == "execute"
+        new_status = "approved" if auto_execute else "timeout"
+        values: dict[str, Any] = {
+            "status": new_status,
+            "operated_at": current,
+            "updated_at": current,
+        }
+        if auto_execute:
+            values["approved_at"] = current
+            values["execution_result"] = json.dumps(
+                {
+                    "auto_approved": True,
+                    "reason": "timeout_default_execute",
+                    "grade": grade,
+                    "pending_execution": True,
+                },
+                ensure_ascii=False,
+            )
+        result = await session.execute(
+            update(Proposal)
+            .where(Proposal.id == proposal_id, Proposal.status == "pending")
+            .values(**values)
+        )
+        if not result.rowcount:
+            continue
+        add_audit(
+            session,
+            member_id=member_id,
+            action=(
+                "proposal.timeout_auto_approved" if auto_execute else "proposal.timeout"
+            ),
+            target=f"proposal:{proposal_id}",
+            detail={
+                "grade": grade,
+                "timeout_default": timeout_default,
+                "from_status": "pending",
+                "to_status": new_status,
+                "pending_execution": auto_execute,
+            },
+        )
+        await session.commit()
+        (auto_approved_ids if auto_execute else timed_out_ids).append(proposal_id)
+    return {
+        "scanned": len(rows),
+        "auto_approved": len(auto_approved_ids),
+        "timed_out": len(timed_out_ids),
+        "auto_approved_ids": auto_approved_ids,
+        "timed_out_ids": timed_out_ids,
+    }
 
 class ProposalService:
     def __init__(
@@ -170,6 +247,9 @@ class ProposalService:
         member_id: int | None,
         source: str = "proposal",
         event_log_id: int | None = None,
+        grade: str = "L2b",
+        timeout_default: str = "skip",
+        auto_execute: bool = False,
     ) -> tuple[dict[str, Any] | None, str]:
         settings = self._config.global_settings()
         now = _utcnow()
@@ -204,10 +284,22 @@ class ProposalService:
                 source=source,
                 risk_level=risk_level,
                 risk_source=risk_source,
+                grade=grade,
+                timeout_default=timeout_default,
                 thought=thought,
                 suggestion=suggestion,
                 actions_json=json.dumps(actions, ensure_ascii=False),
-                status="pending",
+                # L1/已授权自动执行：直接进 approved 待消费，不等人工审批
+                status="approved" if auto_execute else "pending",
+                approved_at=now if auto_execute else None,
+                execution_result=(
+                    json.dumps(
+                        {"auto_approved": True, "reason": "grade_auto_execute",
+                         "grade": grade, "pending_execution": True},
+                        ensure_ascii=False,
+                    )
+                    if auto_execute else None
+                ),
                 member_id=member_id,
                 expire_at=now + timedelta(seconds=timeout_seconds),
                 created_at=now,
@@ -352,34 +444,192 @@ class ProposalService:
         await self._publish("proposal.updated", updated)
         return updated
 
+    # ---------- 待自动执行消费与一键撤销（V1.8 二期） ----------
+
+    @staticmethod
+    def _reverse_actions(actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """推导反向动作：优先用动作自带 reverse，其次开关类互逆；推导不出则不编造。"""
+        swap = {"turn_on": "turn_off", "turn_off": "turn_on",
+                "open_cover": "close_cover", "close_cover": "open_cover"}
+        reversed_actions: list[dict[str, Any]] = []
+        for action in reversed(actions):
+            if isinstance(action.get("reverse"), dict):
+                reversed_actions.append(action["reverse"])
+            elif action.get("service") in swap:
+                reversed_actions.append({
+                    "domain": action.get("domain"),
+                    "service": swap[action["service"]],
+                    "entity_id": action.get("entity_id"),
+                    "data": {},
+                })
+        return reversed_actions
+
+    async def _run_actions(self, actions: list[dict[str, Any]]) -> tuple[bool, list[dict[str, Any]]]:
+        results: list[dict[str, Any]] = []
+        for action in actions:
+            payload = dict(action.get("data") or {})
+            if action.get("entity_id"):
+                payload["entity_id"] = action["entity_id"]
+            try:
+                output = await self._adapter.call_service(
+                    str(action.get("domain")), str(action.get("service")), payload
+                )
+                results.append({"action": action, "ok": True, "result": output})
+            except Exception as exc:  # noqa: BLE001 - 单条失败即整体失败，不自动重试
+                results.append({"action": action, "ok": False, "error": str(exc)[:300]})
+                return False, results
+        return True, results
+
+    async def process_auto_approved(self) -> dict[str, Any]:
+        """消费待自动执行提案（L2a 超时默认执行 / L1 直达 approved）。
+
+        逐条过 ActionGuard，校验通过才执行转 executed，失败转 failed 并审计。
+        无 guard/adapter 时不消费、保持待执行，不假装成功。
+        """
+        summary = {"scanned": 0, "executed": 0, "failed": 0, "skipped": 0}
+        if self._guard is None or self._adapter is None:
+            return summary
+        async with self._session_factory() as session:
+            rows = (
+                (await session.execute(
+                    select(Proposal).where(Proposal.status == "approved")
+                    .order_by(Proposal.approved_at, Proposal.id)
+                )).scalars().all()
+            )
+            pending = []
+            for row in rows:
+                result = _loads(row.execution_result, raw=True)
+                if isinstance(result, dict) and result.get("pending_execution"):
+                    pending.append((row.id, row.member_id, row.grade))
+        summary["scanned"] = len(pending)
+        for proposal_id, member_id, grade in pending:
+            member = None
+            if member_id is not None:
+                async with self._session_factory() as session:
+                    member = await session.get(Member, member_id)
+            async with self._session_factory() as session:
+                proposal = await session.get(Proposal, proposal_id)
+                actions = _loads(proposal.actions_json) if proposal else []
+            guard = await self._guard.check(actions, member=member, source="proposal_auto")
+            if not guard.passed:
+                reason = "; ".join(guard.reasons)[:500]
+                if await self._cas(None, proposal_id, "approved", "failed",
+                                   execution_result=json.dumps(
+                                       {"auto_executed": False, "error": reason},
+                                       ensure_ascii=False)):
+                    await self._audit(member_id, "proposal.auto_execute_failed",
+                                      proposal_id, {"grade": grade, "reason": reason})
+                    summary["failed"] += 1
+                else:
+                    summary["skipped"] += 1
+                continue
+            if not await self._cas(None, proposal_id, "approved", "executing"):
+                summary["skipped"] += 1
+                continue
+            ok, results = await self._run_actions(actions)
+            final_status = "executed" if ok else "failed"
+            payload = {
+                "auto_executed": ok,
+                "grade": grade,
+                "results": results,
+                "reverse_actions": self._reverse_actions(actions) if ok else [],
+            }
+            await self._cas(
+                None, proposal_id, "executing", final_status,
+                executed_at=_utcnow() if ok else None,
+                execution_result=json.dumps(payload, ensure_ascii=False)[:8000],
+            )
+            await self._audit(member_id, f"proposal.auto_{final_status}",
+                              proposal_id, {"grade": grade})
+            summary[final_status] += 1
+            await self._publish("proposal.updated", await self.get(proposal_id))
+        if summary["executed"]:
+            self._count("auto_executed", summary["executed"])
+        if summary["failed"]:
+            self._count("auto_failed", summary["failed"])
+        return summary
+
+    async def undo(self, proposal_id: int, member) -> dict[str, Any]:
+        """一键撤销已自动执行的提案：按记录的反向动作经 ActionGuard 执行。
+
+        无反向信息明确返回不可撤销原因；撤销写审计并计入反馈（undone，供降档）。
+        """
+        async with self._session_factory() as session:
+            proposal = await session.get(Proposal, proposal_id)
+            if proposal is None:
+                raise ProposalError(404, "proposal not found")
+            status, result = proposal.status, _loads(proposal.execution_result, raw=True)
+            signatures = self._signatures_of(proposal)
+        if status != "executed" or not isinstance(result, dict) or not result.get("auto_executed"):
+            raise ProposalError(409, "只有已自动执行的提案可一键撤销")
+        if result.get("undone"):
+            raise ProposalError(409, "该提案已撤销")
+        reverse = result.get("reverse_actions") or []
+        if not reverse:
+            raise ProposalError(422, "无反向动作信息，无法自动撤销，请手动调整")
+        if self._guard is None or self._adapter is None:
+            raise ProposalError(503, "execution is not available")
+        guard = await self._guard.check(reverse, member=member, source="proposal_undo")
+        if not guard.passed:
+            raise ProposalError(422, f"action guard rejected: {'; '.join(guard.reasons)[:500]}")
+        ok, results = await self._run_actions(reverse)
+        if not ok:
+            await self._audit(getattr(member, "id", None), "proposal.undo_failed",
+                              proposal_id, {"results": results})
+            raise ProposalError(502, "撤销执行失败，请手动调整")
+        result["undone"] = True
+        result["undo_results"] = results
+        async with self._session_factory() as session:
+            await session.execute(
+                update(Proposal).where(Proposal.id == proposal_id)
+                .values(execution_result=json.dumps(result, ensure_ascii=False)[:8000],
+                        operated_at=_utcnow(), updated_at=_utcnow())
+            )
+            add_audit(session, member_id=getattr(member, "id", None),
+                      action="proposal.undone", target=f"proposal:{proposal_id}",
+                      detail={"reverse_actions": reverse})
+            await session.commit()
+        if member is not None:
+            await self.record_feedback(member.id, signatures, "proposal", "undone")
+        self._count("undone")
+        updated = await self.get(proposal_id)
+        await self._publish("proposal.updated", updated)
+        return updated
+
+    async def _audit(self, member_id, action: str, proposal_id: int, detail: dict) -> None:
+        async with self._session_factory() as session:
+            add_audit(session, member_id=member_id, action=action,
+                      target=f"proposal:{proposal_id}", detail=detail)
+            await session.commit()
+
     # ---------- 超时扫描 ----------
 
     async def sweep_expired(self) -> int:
-        now = _utcnow()
-        expired_ids: list[int] = []
         async with self._session_factory() as session:
-            ids = list(
-                (
-                    await session.execute(
-                        select(Proposal.id).where(
-                            Proposal.status == "pending", Proposal.expire_at < now
-                        )
-                    )
-                )
-                .scalars()
-                .all()
+            result = await process_expired_proposals(session)
+        for proposal_id in result["auto_approved_ids"]:
+            await self._publish(
+                "proposal.updated",
+                {"proposal_id": proposal_id, "status": "approved", "auto_approved": True},
             )
-            for proposal_id in ids:
-                if await self._cas(session, proposal_id, "pending", "timeout", operated_at=now):
-                    expired_ids.append(proposal_id)
-        for proposal_id in expired_ids:
+        for proposal_id in result["timed_out_ids"]:
             await self._publish(
                 "proposal.updated", {"proposal_id": proposal_id, "status": "timeout"}
             )
-        if expired_ids:
-            self._count("timeout", len(expired_ids))
-            logger.info("proposal.timeout", count=len(expired_ids))
-        return len(expired_ids)
+        processed = result["auto_approved"] + result["timed_out"]
+        # 超时转待自动执行的提案同轮消费（过 ActionGuard 才执行）
+        consumed = await self.process_auto_approved()
+        if result["auto_approved"]:
+            self._count("timeout_auto_approved", result["auto_approved"])
+        if result["timed_out"]:
+            self._count("timeout", result["timed_out"])
+        if processed:
+            logger.info(
+                "proposal.expired_processed",
+                auto_approved=result["auto_approved"],
+                timed_out=result["timed_out"],
+            )
+        return processed
 
     async def run_sweeper(self, interval: float = 30.0) -> None:
         while True:
@@ -402,7 +652,7 @@ class ProposalService:
     ) -> None:
         if not signatures:
             return
-        rejected = decision == "rejected"
+        rejected = decision in ("rejected", "undone")  # 撤销与拒绝同为负反馈，喂降档
         now = _utcnow()
         try:
             async with self._session_factory() as session:

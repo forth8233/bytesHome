@@ -22,6 +22,12 @@ DEFAULT_GLOBAL: dict[str, Any] = {
     "feedback_reject_threshold": 2,
     "notify_min_interval_seconds": 300,
     "llm_rate_limit_per_minute": 30,
+    # V1.7-c 成本账：日 token 预算（0=不限，只判定不拦截）；模型单价元/百万 tokens
+    "daily_token_budget": 0,
+    "model_pricing": {},
+    # V1.8 二期看护提醒默认配置（孩子放学窗 / 老人无活动阈值），可在设置覆盖
+    "child_reminder": {"enabled": True, "window_start": "16:30", "window_end": "18:00"},
+    "elder_reminder": {"enabled": True, "threshold_hours": 4},
     "retention": {"event_days": 30, "trace_days": 30, "audit_days": 180, "chat_days": 90},
     "fast_path": {
         "enabled": True,

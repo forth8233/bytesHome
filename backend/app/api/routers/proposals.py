@@ -64,6 +64,16 @@ async def reject_proposal(
         raise _translate(exc) from exc
 
 
+@router.post("/{proposal_id}/undo")
+async def undo_proposal(
+    proposal_id: int, user: CurrentUser, request: Request
+) -> dict[str, Any]:
+    try:
+        return await _service(request).undo(proposal_id, user)
+    except ProposalError as exc:
+        raise _translate(exc) from exc
+
+
 @router.post("/{proposal_id}/cancel")
 async def cancel_proposal(
     proposal_id: int, user: CurrentUser, request: Request

@@ -1,11 +1,12 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from fastapi import APIRouter, Query, Request
 from sqlalchemy import func, select
 
 from app.api.deps import AdminUser, ConfigDep, CurrentUser, DbSession
-from app.db.models import Proposal, ReasoningTrace
+from app.db.models import Proposal, ReasoningTrace, utcnow
+from app.services.cost import aggregate_usage, check_budget
 
 router = APIRouter(prefix="/api", tags=["stats"])
 
@@ -59,6 +60,21 @@ async def stats(
         "proposal_service": proposal_service.counters if proposal_service is not None else {},
     }
 
+
+@router.get("/stats/cost")
+async def cost_stats(
+    user: CurrentUser,
+    session: DbSession,
+    days: int = Query(7, ge=1, le=90),
+) -> dict[str, Any]:
+    """只读成本聚合与当日预算状态；权限与现有 /api/stats 一致。"""
+    end_day = utcnow().date()
+    start_day = end_day - timedelta(days=days - 1)
+    return {
+        "days": days,
+        "usage": await aggregate_usage(session, start_day=start_day, end_day=end_day),
+        "budget": await check_budget(session, day=end_day),
+    }
 
 @router.get("/stats/fastpath")
 async def fastpath_stats(user: CurrentUser, request: Request) -> dict[str, Any]:

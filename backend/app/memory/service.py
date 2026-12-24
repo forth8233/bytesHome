@@ -1,13 +1,15 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timedelta
+from statistics import median
 from typing import Any
 
 from fastapi import HTTPException, status
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import Member, MemberPreference, UserFeedback, utcnow
+from app.db.models import Member, MemberPreference, Space, UserFeedback, utcnow
 from app.services.audit import add_audit
 
 # 值类型白名单
@@ -20,7 +22,23 @@ VALID_VALUE_TYPES = {
     "json",
 }
 VALID_SOURCES = {"manual", "llm", "rule", "voice"}
-VALID_SCOPES = {"member", "home", "global"}
+VALID_SCOPES = {"member", "home", "global", "space"}
+# 8 类家庭记忆；空字符串兼容存量未分类数据
+VALID_CATEGORIES = {
+    "member",
+    "lifestyle",
+    "routine",
+    "environment",
+    "space",
+    "event",
+    "device",
+    "energy",
+}
+
+
+def _validate_category(category: str) -> None:
+    if category and category not in VALID_CATEGORIES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 category")
 
 
 def _derive_domain(key: str) -> str:
@@ -77,6 +95,9 @@ def _serialize_preference(row: MemberPreference) -> dict[str, Any]:
         "scope": row.scope,
         "value_type": row.value_type,
         "value_json": row.value_json,
+        "category": row.category,
+        "valid_until": row.valid_until.isoformat() if row.valid_until else None,
+        "evidence_count": row.evidence_count,
         "updated_at": row.updated_at.isoformat() if row.updated_at else None,
     }
 
@@ -123,6 +144,8 @@ class MemoryService:
         source: str = "manual",
         confidence: float = 1.0,
         scope: str = "member",
+        category: str = "",
+        valid_until: datetime | None = None,
     ) -> dict[str, Any]:
         if value_type not in VALID_VALUE_TYPES:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 value_type")
@@ -130,6 +153,7 @@ class MemoryService:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 source")
         if scope not in VALID_SCOPES:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 scope")
+        _validate_category(category)
         if not (0.0 <= confidence <= 1.0):
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "confidence 需在 0~1")
         _validate_value(value_type, value_json)
@@ -150,6 +174,8 @@ class MemoryService:
                 source=source,
                 confidence=confidence,
                 scope=scope,
+                category=category,
+                valid_until=valid_until,
             )
             self._session.add(row)
         else:
@@ -160,6 +186,8 @@ class MemoryService:
             row.source = source
             row.confidence = confidence
             row.scope = scope
+            row.category = category
+            row.valid_until = valid_until
             row.updated_at = utcnow()
         await self._session.commit()
         await self._session.refresh(row)
@@ -177,6 +205,8 @@ class MemoryService:
         source: str | None = None,
         confidence: float | None = None,
         scope: str | None = None,
+        category: str | None = None,
+        valid_until: datetime | None = None,
     ) -> dict[str, Any]:
         row = await self._require_preference(member_id, pref_id)
         if key is not None and key != row.key:
@@ -213,6 +243,11 @@ class MemoryService:
             if scope not in VALID_SCOPES:
                 raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 scope")
             row.scope = scope
+        if category is not None:
+            _validate_category(category)
+            row.category = category
+        if valid_until is not None:
+            row.valid_until = valid_until
         row.updated_at = utcnow()
         await self._session.commit()
         await self._session.refresh(row)
@@ -291,3 +326,408 @@ class MemoryService:
         if row is None or row.member_id != member_id:
             raise HTTPException(status.HTTP_404_NOT_FOUND, "preference not found")
         return row
+
+
+# ---- V1.7-b 空间记忆：空间 × 时段 × 维度画像（只记忆与标注，不执行动作） ----
+
+VALID_TIME_BUCKETS = {
+    "dawn",
+    "morning",
+    "noon",
+    "afternoon",
+    "evening",
+    "night",
+    "midnight",
+}
+# 维度 -> 家庭记忆 category
+SPACE_DIMENSION_CATEGORIES = {
+    "climate_temp": "environment",
+    "climate_mode": "environment",
+    "light": "environment",
+    "curtain": "environment",
+    "fresh_air": "environment",
+    "humidity": "environment",
+    "media": "device",
+}
+VALID_SPACE_DIMENSIONS = set(SPACE_DIMENSION_CATEGORIES)
+
+
+def _readiness(evidence_count: int) -> str:
+    if evidence_count >= 7:
+        return "auto"
+    if evidence_count >= 3:
+        return "propose"
+    return "observe"
+
+
+def _space_key(space_id: int, time_bucket: str, dimension: str) -> str:
+    return f"space.{space_id}.{time_bucket}.{dimension}"
+
+
+# ---- 抽取聚合与季节（学习闭环轮）----
+# 最小改动：不加表不改 key。value 仍存聚合后的字符串（旧调用方无感），
+# value_json 存 {"samples": [...], "season_samples": {season: [...]},
+#                "season_values": {season: value}}。
+# climate_temp 数值维度按中位数聚合；其余维度按季节记最近值。
+# 旧行 value_json 为空：首次新观察时把旧 value 作为一个历史样本并入。
+
+VALID_SEASONS = {"summer", "winter", "transition"}
+NUMERIC_SPACE_DIMENSIONS = {"climate_temp"}
+_MAX_SAMPLES = 50
+
+
+def season_for(month: int) -> str:
+    """按月份分季节：6-8 夏、12/1/2 冬、其余过渡季。"""
+    if month in (6, 7, 8):
+        return "summer"
+    if month in (12, 1, 2):
+        return "winter"
+    return "transition"
+
+
+def _fmt_number(value: float) -> str:
+    return str(int(value)) if float(value).is_integer() else str(round(value, 1))
+
+
+def _load_profile_meta(row: MemberPreference) -> dict[str, Any]:
+    if row.value_json:
+        try:
+            meta = json.loads(row.value_json)
+        except (ValueError, TypeError):
+            meta = None
+        if isinstance(meta, dict) and ("samples" in meta or "season_values" in meta):
+            return meta
+    # 向后兼容：旧行只有 value 字符串，作为一个历史样本
+    return {"samples": [row.value] if row.value else [], "season_samples": {},
+            "season_values": {}}
+
+
+def _aggregated_value(dimension: str, meta: dict[str, Any], season: str,
+                      fallback: str) -> tuple[str, str, int]:
+    """返回 (生效值, 生效季节来源, 样本数)：同季优先，无同季回退全样本/最近值。"""
+    if dimension in NUMERIC_SPACE_DIMENSIONS:
+        season_samples = (meta.get("season_samples") or {}).get(season) or []
+        samples = season_samples or (meta.get("samples") or [])
+        numbers = []
+        for sample in samples:
+            try:
+                numbers.append(float(sample))
+            except (TypeError, ValueError):
+                continue
+        if numbers:
+            source = season if season_samples else "all"
+            return _fmt_number(median(numbers)), source, len(numbers)
+        return fallback, "all", 0
+    season_values = meta.get("season_values") or {}
+    if season in season_values:
+        return str(season_values[season]), season, len(meta.get("samples") or [])
+    return fallback, "all", len(meta.get("samples") or [])
+
+
+async def record_space_observation(
+    session: AsyncSession,
+    space_id: int,
+    time_bucket: str,
+    dimension: str,
+    value: str,
+    source: str = "rule",
+    *,
+    now: datetime | None = None,
+    season: str | None = None,
+) -> dict[str, Any]:
+    """记录一次空间状态观察：新建 evidence_count=1，已存在则累加证据。
+
+    climate_temp 按样本中位数聚合（同季样本优先），其余维度按季节记最近值；
+    value 字段存当前季节生效的聚合值，样本与季节数据存 value_json。
+    """
+    if time_bucket not in VALID_TIME_BUCKETS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 time_bucket")
+    if dimension not in VALID_SPACE_DIMENSIONS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 dimension")
+    if source not in VALID_SOURCES:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 source")
+    current = now or utcnow()
+    season = season or season_for(current.month)
+    if season not in VALID_SEASONS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 season")
+    space = await session.get(Space, space_id)
+    if space is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "space not found")
+    # MemberPreference.member_id 非空：画像挂空间主成员，无则挂最早成员
+    owner_id = space.primary_member_id
+    if owner_id is None:
+        owner_id = await session.scalar(select(Member.id).order_by(Member.id).limit(1))
+    if owner_id is None:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "无成员可承载空间画像")
+
+    key = _space_key(space_id, time_bucket, dimension)
+    row = await session.scalar(
+        select(MemberPreference).where(
+            MemberPreference.scope == "space", MemberPreference.key == key
+        )
+    )
+    if row is None:
+        meta: dict[str, Any] = {"samples": [], "season_samples": {}, "season_values": {}}
+        row = MemberPreference(
+            member_id=owner_id,
+            key=key,
+            value=value,
+            domain="space",
+            source=source,
+            scope="space",
+            category=SPACE_DIMENSION_CATEGORIES[dimension],
+            evidence_count=1,
+        )
+        session.add(row)
+    else:
+        meta = _load_profile_meta(row)
+        row.source = source
+        row.category = SPACE_DIMENSION_CATEGORIES[dimension]
+        row.evidence_count = (row.evidence_count or 0) + 1
+        row.updated_at = current
+    samples = list(meta.get("samples") or [])
+    samples.append(value)
+    meta["samples"] = samples[-_MAX_SAMPLES:]
+    season_samples = dict(meta.get("season_samples") or {})
+    season_samples[season] = (list(season_samples.get(season) or []) + [value])[-_MAX_SAMPLES:]
+    meta["season_samples"] = season_samples
+    season_values = dict(meta.get("season_values") or {})
+    season_values[season] = value
+    meta["season_values"] = season_values
+    row.value_json = json.dumps(meta, ensure_ascii=False)
+    row.value, value_season, sample_count = _aggregated_value(dimension, meta, season, value)
+    await session.commit()
+    await session.refresh(row)
+    result = _serialize_preference(row)
+    result.update(
+        space_id=space_id,
+        time_bucket=time_bucket,
+        dimension=dimension,
+        readiness=_readiness(row.evidence_count),
+        season=season,
+        value_season=value_season,
+        sample_count=sample_count,
+    )
+    return result
+
+
+async def get_space_profile(
+    session: AsyncSession,
+    space_id: int,
+    time_bucket: str | None = None,
+    *,
+    now: datetime | None = None,
+    season: str | None = None,
+) -> list[dict[str, Any]]:
+    """读取空间画像（可按时段过滤），标注 readiness，仅标注不执行。
+
+    生效值同季优先、无同季回退全样本聚合/最近值；旧行（无样本结构）原样返回 value。
+    """
+    if time_bucket is not None and time_bucket not in VALID_TIME_BUCKETS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 time_bucket")
+    season = season or season_for((now or utcnow()).month)
+    if season not in VALID_SEASONS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 season")
+    rows = (
+        await session.scalars(
+            select(MemberPreference)
+            .where(
+                MemberPreference.scope == "space",
+                MemberPreference.key.like(f"space.{space_id}.%"),
+            )
+            .order_by(MemberPreference.key)
+        )
+    ).all()
+    profile: list[dict[str, Any]] = []
+    for row in rows:
+        parts = row.key.split(".")
+        if len(parts) != 4:
+            continue
+        bucket, dimension = parts[2], parts[3]
+        if time_bucket is not None and bucket != time_bucket:
+            continue
+        meta = _load_profile_meta(row)
+        value, value_season, sample_count = _aggregated_value(
+            dimension, meta, season, row.value
+        )
+        profile.append(
+            {
+                "id": row.id,
+                "space_id": space_id,
+                "time_bucket": bucket,
+                "dimension": dimension,
+                "value": value,
+                "season": season,
+                "value_season": value_season,
+                "sample_count": sample_count,
+                "category": row.category,
+                "evidence_count": row.evidence_count,
+                "readiness": _readiness(row.evidence_count or 0),
+                "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+            }
+        )
+    return profile
+
+
+async def decay_space_profiles(
+    session: AsyncSession,
+    now: datetime | None = None,
+) -> dict[str, int]:
+    """画像衰减：30 天未更新证据减半，90 天未更新且证据<=1 删除。
+
+    衰减不刷新 updated_at，否则条目永远到不了 90 天删除线。只提供函数，不挂定时任务。
+    """
+    now = now or utcnow()
+    rows = (
+        await session.scalars(
+            select(MemberPreference).where(MemberPreference.scope == "space")
+        )
+    ).all()
+    decayed = deleted = 0
+    for row in rows:
+        if row.updated_at is None:
+            continue
+        age = now - row.updated_at
+        if age >= timedelta(days=90) and (row.evidence_count or 0) <= 1:
+            await session.delete(row)
+            deleted += 1
+        elif age >= timedelta(days=30) and (row.evidence_count or 0) > 0:
+            row.evidence_count = (row.evidence_count or 0) // 2
+            decayed += 1
+    await session.commit()
+    return {"scanned": len(rows), "decayed": decayed, "deleted": deleted}
+
+
+async def run_periodic_decay(session_factory, *, interval_seconds: float = 86400.0,
+                             initial_delay_seconds: float = 60.0) -> None:
+    """空间画像衰减每日调度（V1.8 二期）：失败只记日志，不阻塞主流程。"""
+    import asyncio
+
+    import structlog
+
+    log = structlog.get_logger(__name__)
+    await asyncio.sleep(initial_delay_seconds)
+    while True:
+        try:
+            async with session_factory() as session:
+                result = await decay_space_profiles(session)
+            log.info("space_profile.decay", **result)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 - 衰减失败不能终止后台任务
+            log.exception("space_profile.decay_failed")
+        await asyncio.sleep(interval_seconds)
+
+
+async def resolve_preference(
+    session: AsyncSession,
+    *,
+    member_id: int | None,
+    space_id: int | None,
+    key: str,
+    default: Any = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """scope 三级仲裁：手动调整 > 个人 > 空间 > 家庭 > 默认。
+
+    返回 {value, source_layer, preference_id}；过期（valid_until 已过）条目不参与。
+    空间层认 scope=space 且 key 相同，或画像式 key 以 space.{space_id}. 开头且尾段等于 key。
+    """
+    current = now or utcnow()
+    rows = (await session.scalars(
+        select(MemberPreference).where(
+            (MemberPreference.key == key)
+            | (MemberPreference.key.like(f"space.{space_id}.%.{key}"))
+            if space_id is not None else MemberPreference.key == key
+        )
+    )).all()
+    layers: dict[str, MemberPreference] = {}
+    for row in rows:
+        if row.valid_until is not None and row.valid_until <= current:
+            continue
+        if member_id is not None and row.member_id == member_id and row.source == "manual" \
+                and row.scope in ("member", "home", "global") and row.key == key:
+            layer = "manual"
+        elif member_id is not None and row.member_id == member_id and row.scope == "member" and row.key == key:
+            layer = "member"
+        elif row.scope == "space" and space_id is not None and (
+            row.key == key or row.key.startswith(f"space.{space_id}.")
+        ):
+            layer = "space"
+        elif row.scope in ("home", "global") and row.key in (key, f"home.{key}"):
+            layer = "home"
+        else:
+            continue
+        prev = layers.get(layer)
+        if prev is None or (row.updated_at or current) >= (prev.updated_at or current):
+            layers[layer] = row
+    for layer in ("manual", "member", "space", "home"):
+        if layer in layers:
+            row = layers[layer]
+            return {"value": row.value, "source_layer": layer, "preference_id": row.id}
+    return {"value": default, "source_layer": "default", "preference_id": None}
+
+
+# ---- 习惯可视化（学习闭环轮）：分类计数 + 空间画像 + 单条删除 ----
+
+async def habits_overview(session: AsyncSession, actor: Member) -> dict[str, Any]:
+    """习惯总览：8 类家庭记忆计数、空间画像（按空间/时段/readiness）、习惯清单。
+
+    可见范围：管理员看全部；普通成员看自己的 + 空间/家庭/全局层。
+    """
+    rows = (await session.scalars(select(MemberPreference).order_by(MemberPreference.key))).all()
+    if actor.role != "admin":
+        rows = [r for r in rows if r.member_id == actor.id or r.scope in ("space", "home", "global")]
+    category_counts = {category: 0 for category in sorted(VALID_CATEGORIES)}
+    category_counts["uncategorized"] = 0
+    for row in rows:
+        category_counts[row.category if row.category in VALID_CATEGORIES else "uncategorized"] += 1
+
+    spaces = (await session.scalars(select(Space).order_by(Space.id))).all()
+    space_profiles = []
+    for space in spaces:
+        profile = await get_space_profile(session, space.id)
+        by_bucket: dict[str, list[dict[str, Any]]] = {}
+        for entry in profile:
+            by_bucket.setdefault(entry["time_bucket"], []).append(entry)
+        space_profiles.append({
+            "space_id": space.id,
+            "space_name": space.name,
+            "room_type": space.room_type,
+            "profile": profile,
+            "by_time_bucket": by_bucket,
+            "readiness_counts": {
+                tier: sum(1 for e in profile if e["readiness"] == tier)
+                for tier in ("observe", "propose", "auto")
+            },
+        })
+    return {
+        "category_counts": category_counts,
+        "total_habits": len(rows),
+        "habits": [_serialize_preference(row) for row in rows],
+        "spaces": space_profiles,
+    }
+
+
+async def delete_habit(
+    session: AsyncSession, actor: Member, pref_id: int, *, ip: str = ""
+) -> dict[str, Any]:
+    """删除单条习惯：本人或管理员可删，删除写审计（memory.habit_delete）。"""
+    row = await session.get(MemberPreference, pref_id)
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "habit not found")
+    if actor.role != "admin" and row.member_id != actor.id:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "只能删除自己的习惯")
+    snapshot = _serialize_preference(row)
+    await session.delete(row)
+    add_audit(
+        session,
+        member_id=actor.id,
+        action="memory.habit_delete",
+        target=f"preference:{pref_id}",
+        detail={"key": snapshot["key"], "scope": snapshot["scope"],
+                "category": snapshot["category"], "owner_member_id": snapshot["member_id"]},
+        ip=ip,
+    )
+    await session.commit()
+    return {"deleted": True, "habit": snapshot}

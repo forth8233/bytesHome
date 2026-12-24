@@ -11,6 +11,7 @@ from fastapi.responses import JSONResponse
 from app.agent.context import ContextBuilder
 from app.agent.proposals import ProposalService
 from app.agent.reasoner import Reasoner
+from app.agent.wiring import run_periodic_wiring
 from app.api.routers import (
     audit,
     auth,
@@ -41,6 +42,8 @@ from app.fastpath.engine import FastPathEngine
 from app.fastpath.scheduler import ScheduleRunner
 from app.ha.adapter import HAAdapter
 from app.llm.client import LLMClient
+from app.memory.service import run_periodic_decay
+from app.memory.space_ingest import SpaceMemorySink
 from app.notify.notifier import HANotifier, MultiNotifier
 from app.notify.sse import SSEHub
 from app.safety.guard import ActionGuard
@@ -68,6 +71,10 @@ async def lifespan(app: FastAPI):
     await pipeline.start()
     log_sink = EventLogSink(SessionFactory, bus.subscribe("persist"))
     await log_sink.start()
+    space_memory_sink = SpaceMemorySink(
+        SessionFactory, bus.subscribe("space_memory"), registry=adapter.registry
+    )
+    await space_memory_sink.start()
     adapter.event_sink = pipeline.handle
     await adapter.start()
 
@@ -124,7 +131,7 @@ async def lifespan(app: FastAPI):
         proposals=proposal_service,
         session_factory=SessionFactory,
         sse=sse_hub,
-        notifier=MultiNotifier(HANotifier(config, adapter), channel_notifier),
+        notifier=(multi_notifier := MultiNotifier(HANotifier(config, adapter), channel_notifier)),
     )
     await reasoner.start()
     await channel_manager.start()
@@ -136,12 +143,23 @@ async def lifespan(app: FastAPI):
         channel_notifier=channel_notifier,
     )
     sched_task = asyncio.create_task(schedule_runner.run(), name="scheduled-task-runner")
+    decay_task = asyncio.create_task(
+        run_periodic_decay(SessionFactory), name="space-profile-decay"
+    )
+    wiring_task = asyncio.create_task(
+        run_periodic_wiring(
+            SessionFactory, adapter, config,
+            proposal_service=proposal_service, notifier=multi_notifier,
+        ),
+        name="proactive-wiring",
+    )
 
     app.state.config_service = config
     app.state.ha_adapter = adapter
     app.state.event_bus = bus
     app.state.event_pipeline = pipeline
     app.state.event_log_sink = log_sink
+    app.state.space_memory_sink = space_memory_sink
     app.state.sse_hub = sse_hub
     app.state.action_guard = guard
     app.state.proposal_service = proposal_service
@@ -164,11 +182,22 @@ async def lifespan(app: FastAPI):
             await sched_task
         except asyncio.CancelledError:
             pass
+        decay_task.cancel()
+        try:
+            await decay_task
+        except asyncio.CancelledError:
+            pass
+        wiring_task.cancel()
+        try:
+            await wiring_task
+        except asyncio.CancelledError:
+            pass
         await channel_manager.stop()
         await reasoner.stop()
         await adapter.stop()
         adapter.event_sink = None
         await pipeline.stop()
+        await space_memory_sink.stop()
         await log_sink.stop()
         await bus.stop()
         await engine.dispose()
@@ -232,6 +261,7 @@ def create_app() -> FastAPI:
     application.include_router(config_router.router)
     application.include_router(events.router)
     application.include_router(memories.router)
+    application.include_router(memories.habits_router)
     application.include_router(audit.router)
     application.include_router(timers.router)
     application.include_router(chat.router)

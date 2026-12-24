@@ -1,7 +1,8 @@
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 
 from sqlalchemy import (
     Boolean,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -32,6 +33,14 @@ class Member(Base):
     display_name: Mapped[str] = mapped_column(String(64), default="")
     password_hash: Mapped[str] = mapped_column(String(255))
     role: Mapped[str] = mapped_column(String(16), default="member")
+    # 人的模型（家庭记忆一期）：关系/年龄段/常住空间，喂给主动分级硬规则
+    relation: Mapped[str] = mapped_column(String(16), default="other")
+    birth_year: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    age_group: Mapped[str] = mapped_column(String(16), default="adult")
+    home_room_id: Mapped[int | None] = mapped_column(
+        ForeignKey("space.id", ondelete="SET NULL"), nullable=True
+    )
+    is_resident: Mapped[bool] = mapped_column(Boolean, default=True)
     notify_service: Mapped[str | None] = mapped_column(String(128), nullable=True)
     enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     failed_login_count: Mapped[int] = mapped_column(Integer, default=0)
@@ -66,7 +75,42 @@ class MemberPreference(Base):
     scope: Mapped[str] = mapped_column(String(16), default="member")
     value_type: Mapped[str] = mapped_column(String(16), default="text")
     value_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # 家庭记忆一期：8 类分类 / 时效 / 行为验证次数（空 category 兼容存量）
+    category: Mapped[str] = mapped_column(String(16), default="")
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    evidence_count: Mapped[int] = mapped_column(Integer, default=0)
     updated_at: Mapped[datetime] = _ts()
+
+
+class Space(Base):
+    """空间信息：房间归谁、什么类型（elderly/child 等），主动推理先定空间归属。"""
+
+    __tablename__ = "space"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(64))
+    floor: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    room_type: Mapped[str] = mapped_column(String(32), default="normal")
+    primary_member_id: Mapped[int | None] = mapped_column(
+        ForeignKey("member.id", ondelete="SET NULL"), nullable=True
+    )
+    entity_prefix: Mapped[str] = mapped_column(String(128), default="")
+    created_at: Mapped[datetime] = _ts()
+
+
+class FamilyEvent(Base):
+    """重要事件：纪念日/生日等，进主动提醒（L3），不进自动执行。"""
+
+    __tablename__ = "family_event"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(128))
+    event_date: Mapped[date] = mapped_column(Date, nullable=False)
+    recurrence: Mapped[str] = mapped_column(String(16), default="yearly")
+    remind_days_before: Mapped[int] = mapped_column(Integer, default=1)
+    member_ids_json: Mapped[str] = mapped_column(Text, default="[]")
+    note: Mapped[str] = mapped_column(Text, default="")
+    created_at: Mapped[datetime] = _ts()
 
 
 class MemberEntityPermission(Base):
@@ -113,6 +157,9 @@ class Proposal(Base):
     source: Mapped[str] = mapped_column(String(16), default="proposal")
     risk_level: Mapped[str] = mapped_column(String(16), default="low")
     risk_source: Mapped[str] = mapped_column(String(16), default="code")
+    # V1.7-d 主动分级：默认 L2b/skip 保持现有全审批行为
+    grade: Mapped[str] = mapped_column(String(8), default="L2b")
+    timeout_default: Mapped[str] = mapped_column(String(8), default="skip")
     thought: Mapped[str] = mapped_column(Text, default="")
     suggestion: Mapped[str] = mapped_column(Text, default="")
     actions_json: Mapped[str] = mapped_column(Text, default="[]")

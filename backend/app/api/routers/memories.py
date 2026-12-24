@@ -1,3 +1,4 @@
+from datetime import datetime
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Query, Request, status
@@ -5,7 +6,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import AdminUser, CurrentUser, DbSession
 from app.db.models import Member
-from app.memory.service import MemoryService
+from app.memory.service import MemoryService, delete_habit, habits_overview
 
 router = APIRouter(prefix="/api/memories", tags=["memories"])
 
@@ -20,6 +21,8 @@ class PreferenceIn(BaseModel):
     source: str = Field(default="manual", max_length=16)
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     scope: str = Field(default="member", max_length=16)
+    category: str = Field(default="", max_length=16)
+    valid_until: datetime | None = None
     member_id: int | None = None
 
 
@@ -31,6 +34,8 @@ class PreferenceUpdate(BaseModel):
     source: str | None = Field(default=None, max_length=16)
     confidence: float | None = Field(default=None, ge=0.0, le=1.0)
     scope: str | None = Field(default=None, max_length=16)
+    category: str | None = Field(default=None, max_length=16)
+    valid_until: datetime | None = None
 
 
 class PurgeIn(BaseModel):
@@ -77,6 +82,8 @@ async def create_preference(
         source=payload.source,
         confidence=payload.confidence,
         scope=payload.scope,
+        category=payload.category,
+        valid_until=payload.valid_until,
     )
 
 
@@ -96,6 +103,8 @@ async def update_preference(
         source=payload.source,
         confidence=payload.confidence,
         scope=payload.scope,
+        category=payload.category,
+        valid_until=payload.valid_until,
     )
 
 
@@ -130,3 +139,21 @@ async def purge_memories(
     return await MemoryService(session).purge(
         user, target_member_id=payload.member_id, ip=_client_ip(request)
     )
+
+
+# 习惯可视化（学习闭环轮）：/api/memory/habits
+habits_router = APIRouter(prefix="/api/memory", tags=["memory-habits"])
+
+
+@habits_router.get("/habits")
+async def get_habits(user: CurrentUser, session: DbSession) -> dict[str, Any]:
+    """家庭记忆分类计数 + 空间画像（按空间/时段/readiness）+ 习惯清单。"""
+    return await habits_overview(session, user)
+
+
+@habits_router.delete("/habits/{pref_id}")
+async def delete_habit_endpoint(
+    pref_id: int, request: Request, user: CurrentUser, session: DbSession
+) -> dict[str, Any]:
+    """删除单条习惯（本人或管理员），删除写审计。"""
+    return await delete_habit(session, user, pref_id, ip=_client_ip(request))
