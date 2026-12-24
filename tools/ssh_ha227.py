@@ -4,7 +4,7 @@
 Usage:
     python ssh_ha227.py "<remote command>"
 
-Connects to 192.168.2.127 as tantron, passing the password via an env var
+Connects to 192.168.1.100 as HA227_USER, passing the password via an env var
 HA227_PW (so it never appears on a command line). Requires paramiko.
 """
 import os
@@ -12,8 +12,8 @@ import sys
 
 import paramiko
 
-HOST = "192.168.2.127"
-USER = "tantron"
+HOST = os.environ.get("HA227_HOST", "192.168.1.100")
+USER = os.environ.get("HA227_USER", "your-user")
 PORT = 22
 
 

@@ -16,10 +16,10 @@ import posixpath
 
 import paramiko
 
-HOST = "192.168.2.127"
-USER = "tantron"
+HOST = os.environ.get("HA227_HOST", "192.168.1.100")
+USER = os.environ.get("HA227_USER", "your-user")
 PORT = 22
-REMOTE_BASE = "/home/tantron/bytesHome"
+REMOTE_BASE = os.environ.get("HA227_REMOTE_BASE", "/home/your-user/bytesHome")
 
 
 def main() -> int:
@@ -60,7 +60,7 @@ def main() -> int:
         # 2. rebuild + restart selected service, wait for it to be running/healthy
         ctn = "home-agent" if service == "agent" else "home-agent-web"
         cmds = "\n".join([
-            "cd /home/tantron/bytesHome",
+            f"cd {REMOTE_BASE}",
             f"docker compose build {service} 2>&1 | tail -5",
             f"docker compose up -d {service} 2>&1 | tail -5",
             "for i in $(seq 1 40); do "
