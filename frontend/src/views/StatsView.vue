@@ -102,6 +102,19 @@ function bucketRows(bucket) {
 }
 
 // ---- 成本 ----
+const pricing = computed(() => cost.value.data?.pricing || null)
+const pricingModels = computed(() =>
+  Array.isArray(pricing.value?.models) ? pricing.value.models : [],
+)
+const pricingProviders = computed(() =>
+  Array.isArray(pricing.value?.providers) ? pricing.value.providers : [],
+)
+const pricingUnit = computed(() => pricing.value?.unit || '元/百万 tokens')
+function fmtPrice(value) {
+  const parsed = num(value)
+  if (parsed === null) return '—'
+  return parsed >= 1 ? parsed.toFixed(2) : parsed.toFixed(4)
+}
 const usage = computed(() => cost.value.data?.usage || null)
 const usageTotal = computed(() => usage.value?.total || null)
 const budget = computed(() => cost.value.data?.budget || null)
@@ -325,6 +338,33 @@ onMounted(loadAll)
           <p v-if="fastPath?.definition" class="muted" style="margin: 8px 0 0">
             分流率口径：{{ fastPath.definition }}
           </p>
+
+          <div v-if="pricingModels.length" class="pricing-note">
+            <div v-for="item in pricingModels" :key="`${item.provider}:${item.model}`">
+              <span class="muted">当前模型单价（{{ pricingUnit }}）：</span>
+              {{ item.provider_label || item.provider }} · {{ item.model }}：
+              <template v-if="item.source === 'local'">本地模型记 ¥0</template>
+              <template v-else-if="item.input !== null && item.output !== null">
+                输入 ¥{{ fmtPrice(item.input) }} / 输出 ¥{{ fmtPrice(item.output) }}
+                <span class="muted">
+                  （{{ item.source === 'manual' ? '手动配置' : '自动获取自厂家平台' }}）
+                </span>
+              </template>
+              <template v-else>
+                <span class="muted">未从厂家平台获取到该模型单价，成本暂记 0</span>
+              </template>
+            </div>
+            <div
+              v-for="src in pricingProviders"
+              :key="`source:${src.provider}`"
+              class="muted"
+            >
+              单价来源：{{ src.provider_label || src.provider }} 官方定价页
+              （{{ src.url }}）
+              <template v-if="src.fetched_at">，更新于 {{ formatTime(src.fetched_at) }}</template>
+              <template v-if="src.error">；最近一次刷新失败：{{ src.error }}（沿用上次单价）</template>
+            </div>
+          </div>
 
           <div v-if="budget" class="budget-box">
             <div class="budget-head">
@@ -565,6 +605,13 @@ onMounted(loadAll)
   font-size: 22px;
   font-weight: 600;
   line-height: 1.25;
+  word-break: break-word;
+}
+
+.pricing-note {
+  margin-top: 10px;
+  font-size: 13px;
+  line-height: 1.7;
   word-break: break-word;
 }
 

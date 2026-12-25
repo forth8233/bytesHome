@@ -19,6 +19,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AuditLog, ChatMessage, ReasoningTrace, SystemConfig, utcnow
+from app.services.pricing import auto_pricing_models, lookup_price
 
 # kind -> 路径名；未列出的 kind 原样作为路径名
 KIND_TO_PATH = {"proposal": "proactive", "chat": "slow", "memory": "memory"}
@@ -49,14 +50,10 @@ async def _load_global_config(session: AsyncSession) -> dict[str, Any]:
 
 
 def _price_for(model: str, provider: str, pricing: dict[str, Any]) -> dict[str, float] | None:
-    for key in (model, provider):
-        entry = pricing.get(key)
-        if isinstance(entry, dict):
-            return {
-                "input": float(entry.get("input") or 0.0),
-                "output": float(entry.get("output") or 0.0),
-            }
-    return None
+    found = lookup_price(model, provider, pricing)
+    if found is None:
+        return None
+    return {"input": found["input"], "output": found["output"]}
 
 
 async def aggregate_usage(
@@ -71,7 +68,12 @@ async def aggregate_usage(
     start_day = start_day or (end_day - timedelta(days=6))
     if pricing is None:
         config = await _load_global_config(session)
-        pricing = {**DEFAULT_MODEL_PRICING, **(config.get("model_pricing") or {})}
+        # 自动抓取的厂家单价作为基础，手动 model_pricing 覆盖
+        pricing = {
+            **DEFAULT_MODEL_PRICING,
+            **auto_pricing_models(config),
+            **(config.get("model_pricing") or {}),
+        }
     start, _ = _day_range(start_day)
     _, end = _day_range(end_day)
     rows = (

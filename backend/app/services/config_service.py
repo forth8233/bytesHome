@@ -194,6 +194,8 @@ DEFAULT_GLOBAL: dict[str, Any] = {
     # V1.7-c 成本账：日 token 预算（0=不限，只判定不拦截）；模型单价元/百万 tokens
     "daily_token_budget": 0,
     "model_pricing": {},
+    # 厂家平台定价页自动抓取的模型单价缓存（24h 有效；手动 model_pricing 优先）
+    "model_pricing_auto": {},
     # V1.8 二期看护提醒默认配置（孩子放学窗 / 老人无活动阈值），可在设置覆盖
     "child_reminder": {"enabled": True, "window_start": "16:30", "window_end": "18:00"},
     "elder_reminder": {"enabled": True, "threshold_hours": 4},

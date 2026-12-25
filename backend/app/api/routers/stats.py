@@ -7,6 +7,7 @@ from sqlalchemy import func, select
 from app.api.deps import AdminUser, ConfigDep, CurrentUser, DbSession
 from app.db.models import AuditLog, Proposal, ReasoningTrace, utcnow
 from app.services.cost import aggregate_usage, check_budget
+from app.services.pricing import ensure_auto_pricing, pricing_report
 
 router = APIRouter(prefix="/api", tags=["stats"])
 
@@ -65,15 +66,23 @@ async def stats(
 async def cost_stats(
     user: CurrentUser,
     session: DbSession,
+    config: ConfigDep,
     days: int = Query(7, ge=1, le=90),
+    refresh: bool = Query(False),
 ) -> dict[str, Any]:
-    """只读成本聚合与当日预算状态；权限与现有 /api/stats 一致。"""
+    """只读成本聚合与当日预算状态；权限与现有 /api/stats 一致。
+
+    单价按当前配置的在线厂家从官方定价页自动获取并缓存，refresh=true 强制重抓；
+    抓取失败保留旧单价，成本仍按已有单价计算，不影响接口返回。
+    """
+    await ensure_auto_pricing(config, force=refresh)
     end_day = utcnow().date()
     start_day = end_day - timedelta(days=days - 1)
     return {
         "days": days,
         "usage": await aggregate_usage(session, start_day=start_day, end_day=end_day),
         "budget": await check_budget(session, day=end_day),
+        "pricing": pricing_report(config),
     }
 
 @router.get("/stats/reminders")
