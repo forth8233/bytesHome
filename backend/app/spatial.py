@@ -584,12 +584,20 @@ async def assess_domain(session: AsyncSession, space_id: int, domain: str,
         raise HTTPException(422, f"invalid domain {domain}")
     now = now or utcnow()
     observations = observations or {}
+    obs_rows = [
+        {"metric": metric, "value": obs.get("value"),
+         "quality": observation_quality(metric, obs.get("value"), obs.get("observed_at"), now),
+         "observed_at": (obs["observed_at"].isoformat()
+                         if isinstance(obs.get("observed_at"), datetime) else None),
+         "unit": obs.get("unit"), "entity_id": obs.get("entity_id")}
+        for metric, obs in observations.items() if isinstance(obs, dict)
+    ]
     resolved = await resolve_active_goals(session, space_id, domain, now=now,
                                           profile_hint=profile_hint)
     goals = resolved["goals"]
     if not observations and not goals:
         return {"space_id": space_id, "domain": domain, "status": "not_configured",
-                "shadow": shadow, "gaps": [], "candidates": [],
+                "shadow": shadow, "gaps": [], "candidates": [], "observations": [],
                 "explanation": "未配置传感器或目标，不虚构状态"}
     gaps, candidates = [], []
     for goal in goals:
@@ -619,6 +627,7 @@ async def assess_domain(session: AsyncSession, space_id: int, domain: str,
                    else "确认式管理：候选须经 Proposal 确认")
     result = {"space_id": space_id, "domain": domain, "status": "assessed",
               "shadow": shadow, "gaps": gaps, "candidates": candidates,
+              "observations": obs_rows,
               "precedence": resolved["precedence"], "explanation": explanation}
     if shadow:
         session.add(ShadowAssessment(

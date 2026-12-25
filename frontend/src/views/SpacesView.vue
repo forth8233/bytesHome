@@ -56,6 +56,11 @@ const GAP_STATUS = {
   stale: { label: '观测已过期', type: 'warning' },
   invalid: { label: '观测无效', type: 'error' },
 }
+const OBS_QUALITY = {
+  suspect: { label: '可疑', type: 'warning' },
+  stale: { label: '观测已过期', type: 'warning' },
+  invalid: { label: '观测无效', type: 'error' },
+}
 const OCCUPANCY_LABELS = {
   occupied: { label: '有人', type: 'info' },
   unoccupied: { label: '无人', type: 'default' },
@@ -447,6 +452,24 @@ onMounted(loadSpaces)
                   </p>
 
                   <template v-else>
+                    <div v-if="(domainData(domain).observations || []).length" class="obs-row">
+                      <span class="muted">当前观测</span>
+                      <span
+                        v-for="obs in domainData(domain).observations"
+                        :key="`obs-${obs.metric}`"
+                        class="obs-item"
+                      >
+                        <strong>{{ METRIC_LABELS[obs.metric] || obs.metric }}</strong>
+                        {{ fmtMetricValue(obs.metric, obs.value) }}
+                        <n-tag
+                          v-if="obs.quality !== 'valid'"
+                          size="tiny"
+                          :type="(OBS_QUALITY[obs.quality] || {}).type || 'default'"
+                        >
+                          {{ (OBS_QUALITY[obs.quality] || {}).label || obs.quality }}
+                        </n-tag>
+                      </span>
+                    </div>
                     <div
                       v-for="gap in domainData(domain).gaps || []"
                       :key="`${gap.metric}-${gap.goal_id}`"
@@ -709,6 +732,21 @@ onMounted(loadSpaces)
 .gap-row {
   padding: 8px 0;
   border-bottom: 1px solid rgba(128, 128, 128, 0.14);
+}
+
+.obs-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-bottom: 6px;
+  font-size: 13px;
+}
+
+.obs-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .gap-row:last-of-type {

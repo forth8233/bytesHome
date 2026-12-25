@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import structlog
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -12,6 +13,9 @@ from app.api.deps import AdminUser, CurrentUser, DbSession, HADep
 from app.db.models import Capability, EnvironmentGoal, EnvironmentPolicy, Member, Space
 from app.ha.adapter import HAAdapter
 from app.ha.client_rest import HAClientError
+from app.services.space_observations import collect_space_observations
+
+logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/api", tags=["spatial-v23"])
 
@@ -101,23 +105,47 @@ async def space_state(space_id: int, user: CurrentUser, session: DbSession) -> d
             "note": "无可信实时信号时为 unknown，不推断无人"}
 
 
+async def _space_observations(adapter: HAAdapter, space: Space | None) -> dict[str, Any]:
+    """实时读 HA 状态并按区域归集当前空间的环境观测；读不到就返回空，不虚构。"""
+    if space is None:
+        return {}
+    rest = getattr(adapter, "rest", None)
+    if rest is None:
+        return {}
+    try:
+        states = await rest.get_states()
+    except Exception as exc:  # noqa: BLE001 - 观测读取失败不影响其余字段
+        logger.warning("spatial.observations_unavailable", space_id=space.id, error=str(exc))
+        return {}
+    area_of = getattr(getattr(adapter, "registry", None), "area_of", None)
+    return collect_space_observations(space, states, area_of)
+
+
 @router.get("/spaces/{space_id}/environment")
 async def space_environment(space_id: int, user: CurrentUser,
-                            session: DbSession) -> dict[str, Any]:
-    return await spatial.space_environment_summary(session, space_id)
+                            session: DbSession, adapter: HADep) -> dict[str, Any]:
+    space = await session.get(Space, space_id)
+    observations = await _space_observations(adapter, space)
+    return await spatial.space_environment_summary(session, space_id, observations)
 
 
 @router.get("/spaces/{space_id}/domains")
-async def space_domains(space_id: int, user: CurrentUser, session: DbSession) -> dict[str, Any]:
-    summary = await spatial.space_environment_summary(session, space_id)
+async def space_domains(space_id: int, user: CurrentUser, session: DbSession,
+                        adapter: HADep) -> dict[str, Any]:
+    space = await session.get(Space, space_id)
+    observations = await _space_observations(adapter, space)
+    summary = await spatial.space_environment_summary(session, space_id, observations)
     return {"space_id": space_id,
             "domains": {k: v["status"] for k, v in summary["domains"].items()}}
 
 
 @router.get("/spaces/{space_id}/domains/{domain}/assessment")
 async def domain_assessment(space_id: int, domain: str, user: CurrentUser,
-                            session: DbSession) -> dict[str, Any]:
-    return await spatial.assess_domain(session, space_id, domain, {}, shadow=True)
+                            session: DbSession, adapter: HADep) -> dict[str, Any]:
+    space = await session.get(Space, space_id)
+    observations = await _space_observations(adapter, space)
+    return await spatial.assess_domain(
+        session, space_id, domain, observations.get(domain, {}), shadow=True)
 
 
 @router.get("/spaces/{space_id}/assessment")
