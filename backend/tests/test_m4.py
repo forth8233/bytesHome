@@ -12,7 +12,15 @@ from app.agent.proposals import ProposalService
 from app.chat.automation import AutomationValidationError, parse_automation
 from app.chat.schema import ChatDecision
 from app.chat.service import ChatService
-from app.db.models import AuditLog, AutomationDraft, Proposal, ReasoningTrace
+from app.db.models import (
+    AuditLog,
+    AutomationDraft,
+    HabitSuppression,
+    Member,
+    MemberPreference,
+    Proposal,
+    ReasoningTrace,
+)
 from app.db.session import SessionFactory
 from app.llm.client import LLMResult
 from app.llm.dsml import parse_dsml_decision
@@ -487,3 +495,108 @@ def test_chat_endpoints_are_wired(client, auth_headers) -> None:
 
     deleted = client.delete(f"/api/chat/sessions/{session_id}", headers=auth_headers)
     assert deleted.status_code == 204
+
+
+async def test_admin_preference_targets_member_and_delete_audits(client, auth_headers) -> None:
+    """管理员按成员新增/编辑偏好不再 404；删除写抑制标记与审计。"""
+    from app.core.security import hash_password
+
+    async with SessionFactory() as session:
+        other = Member(
+            username="m4_pref_other",
+            display_name="其他成员",
+            password_hash=hash_password("pw123456"),
+            role="member",
+        )
+        session.add(other)
+        await session.commit()
+        await session.refresh(other)
+        other_id = other.id
+
+    try:
+        created = client.post(
+            "/api/memories/preference",
+            json={
+                "key": "climate.其他成员温度",
+                "value": "24",
+                "member_id": other_id,
+            },
+            headers=auth_headers,
+        )
+        assert created.status_code == 201, created.text
+        pref_id = created.json()["id"]
+        assert created.json()["member_id"] == other_id
+
+        updated = client.put(
+            f"/api/memories/preference/{pref_id}",
+            json={"value": "25"},
+            headers=auth_headers,
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["value"] == "25"
+        assert updated.json()["member_id"] == other_id
+
+        # 普通成员不能修改/删除别人的偏好
+        other_login = client.post(
+            "/api/auth/login",
+            json={"username": "m4_pref_other", "password": "pw123456"},
+        )
+        assert other_login.status_code == 200, other_login.text
+        other_headers = {
+            "Authorization": f"Bearer {other_login.json()['access_token']}"
+        }
+        own = client.post(
+            "/api/memories/preference",
+            json={"key": "climate.管理员测试温度", "value": "26"},
+            headers=auth_headers,
+        )
+        assert own.status_code == 201, own.text
+        denied = client.put(
+            f"/api/memories/preference/{own.json()['id']}",
+            json={"value": "27"},
+            headers=other_headers,
+        )
+        assert denied.status_code == 404
+        client.delete(
+            f"/api/memories/preference/{own.json()['id']}", headers=auth_headers
+        )
+
+        deleted = client.delete(
+            f"/api/memories/preference/{pref_id}", headers=auth_headers
+        )
+        assert deleted.status_code == 204
+
+        async with SessionFactory() as session:
+            suppression = await session.scalar(
+                select(HabitSuppression).where(
+                    HabitSuppression.key == "climate.其他成员温度"
+                )
+            )
+            assert suppression is not None
+            audit = await session.scalar(
+                select(AuditLog).where(AuditLog.action == "memory.habit_delete")
+            )
+            assert audit is not None
+            assert await session.get(MemberPreference, pref_id) is None
+    finally:
+        async with SessionFactory() as session:
+            for row in (
+                await session.scalars(
+                    select(HabitSuppression).where(
+                        HabitSuppression.key.in_(
+                            ("climate.其他成员温度", "climate.管理员测试温度")
+                        )
+                    )
+                )
+            ).all():
+                await session.delete(row)
+            for row in (
+                await session.scalars(
+                    select(AuditLog).where(AuditLog.action == "memory.habit_delete")
+                )
+            ).all():
+                await session.delete(row)
+            member = await session.get(Member, other_id)
+            if member is not None:
+                await session.delete(member)
+            await session.commit()

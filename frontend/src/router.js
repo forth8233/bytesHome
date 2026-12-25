@@ -9,7 +9,6 @@ import ScenesView from './views/ScenesView.vue'
 import TimersView from './views/TimersView.vue'
 import SpacesView from './views/SpacesView.vue'
 import GoalsPoliciesView from './views/GoalsPoliciesView.vue'
-import HabitsView from './views/HabitsView.vue'
 import StatsView from './views/StatsView.vue'
 
 const router = createRouter({
@@ -27,7 +26,8 @@ const router = createRouter({
     { path: '/goals', component: GoalsPoliciesView },
     // 「待确认」已并入「提案审批」，旧链接统一跳转
     { path: '/cards', redirect: '/proposals' },
-    { path: '/habits', component: HabitsView },
+    // 「习惯」已并入「记忆」，旧链接统一跳转
+    { path: '/habits', redirect: '/memories' },
     { path: '/stats', component: StatsView },
   ],
 })

@@ -26,7 +26,6 @@ const navItems = [
   { path: '/spaces', label: '空间' },
   { path: '/chat', label: '聊天' },
   { path: '/goals', label: '目标与策略' },
-  { path: '/habits', label: '习惯' },
   { path: '/stats', label: '统计' },
   { path: '/scenes', label: '场景与自动化' },
   { path: '/timers', label: '定时任务' },

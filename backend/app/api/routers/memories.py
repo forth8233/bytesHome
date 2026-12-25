@@ -5,11 +5,12 @@ from fastapi import APIRouter, HTTPException, Query, Request, Response, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import AdminUser, CurrentUser, DbSession
-from app.db.models import Member
+from app.db.models import Member, MemberPreference
 from app.memory.learning import export_replay_cases_json, list_replay_cases
 from app.memory.service import (MemoryService, delete_habit,
                                 get_space_profile, habits_overview,
-                                list_suppressions, release_suppression)
+                                infer_category, list_suppressions,
+                                release_suppression)
 
 router = APIRouter(prefix="/api/memories", tags=["memories"])
 
@@ -85,7 +86,7 @@ async def create_preference(
         source=payload.source,
         confidence=payload.confidence,
         scope=payload.scope,
-        category=payload.category,
+        category=payload.category or infer_category(payload.key),
         valid_until=payload.valid_until,
     )
 
@@ -94,10 +95,13 @@ async def create_preference(
 async def update_preference(
     pref_id: int, payload: PreferenceUpdate, user: CurrentUser, session: DbSession
 ) -> dict[str, Any]:
+    row = await session.get(MemberPreference, pref_id)
+    if row is None or (user.role != "admin" and row.member_id != user.id):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "preference not found")
     if payload.key is None and payload.value is None and payload.value_json is None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "nothing to update")
     return await MemoryService(session).update_preference(
-        user.id,
+        row.member_id,
         pref_id,
         key=payload.key,
         value=payload.value,
@@ -112,8 +116,12 @@ async def update_preference(
 
 
 @router.delete("/preference/{pref_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_preference(pref_id: int, user: CurrentUser, session: DbSession) -> None:
-    await MemoryService(session).delete_preference(user.id, pref_id)
+async def delete_preference(
+    pref_id: int, request: Request, user: CurrentUser, session: DbSession
+) -> Response:
+    """单条删除与习惯删除同口径：写抑制标记防重学，并写审计日志。"""
+    await delete_habit(session, user, pref_id, ip=_client_ip(request))
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/feedback")
