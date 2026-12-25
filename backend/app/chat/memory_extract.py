@@ -7,7 +7,7 @@ from typing import Callable
 from app.chat.schema import MemoryExtraction
 from app.db.models import Member
 from app.llm.client import LLMClient
-from app.memory.service import MemoryService
+from app.memory.service import MemoryService, infer_category
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +26,10 @@ _EXTRACTION_SYSTEM = (
     "- value：给用户原始表述的中文摘要；value_json：与 value_type 一致的结构化值。\n"
     "- value_type：number 用数字；number_range 用 [最小,最大]；boolean 用 true/false；text 用普通文本。\n"
     "- confidence 0~1，越明确越接近 1；scope 默认 member。\n"
+    "- category 必须从以下 8 类里选：member(成员身份/关系)、lifestyle(生活偏好，如饮食/咖啡)、"
+    "routine(作息习惯，如几点起床睡觉)、environment(环境偏好，如空调温度/灯光亮度)、"
+    "space(空间归属/房间用途)、event(重要事件/纪念日)、device(设备使用习惯/场景)、"
+    "energy(用能/定时习惯)；无法归类填空字符串。\n"
     "- 用户表示要取消某条偏好时，intent 填 withdraw 并只填 key。"
 )
 
@@ -93,6 +97,7 @@ async def extract_and_store_memory(
                     source="llm",
                     confidence=item.confidence,
                     scope=item.scope,
+                    category=infer_category(item.key, item.category),
                 )
                 # 常识积累候选：declare 条目标注来源写入后走候选池（回调自身容错）
                 if candidate_sink is not None and item.intent == "declare":

@@ -42,6 +42,33 @@ def _validate_category(category: str) -> None:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "未知 category")
 
 
+# key 首段 -> 8 类家庭记忆 category；抽取未声明分类时的兜底映射
+DOMAIN_CATEGORY = {
+    "member": "member",
+    "lifestyle": "lifestyle",
+    "routine": "routine",
+    "climate": "environment",
+    "light": "environment",
+    "cover": "environment",
+    "curtain": "environment",
+    "environment": "environment",
+    "space": "space",
+    "event": "event",
+    "scene": "device",
+    "device": "device",
+    "media": "device",
+    "energy": "energy",
+}
+
+
+def infer_category(key: str, declared: str = "") -> str:
+    """抽取条目声明了合法 category 就用它，否则按 key 首段域映射；仍未知则留空。"""
+    value = (declared or "").strip().lower()
+    if value in VALID_CATEGORIES:
+        return value
+    return DOMAIN_CATEGORY.get(_derive_domain(key).lower(), "")
+
+
 def _derive_domain(key: str) -> str:
     return key.split(".", 1)[0] if "." in key else key
 
@@ -283,7 +310,8 @@ class MemoryService:
             row.source = source
             row.confidence = confidence
             row.scope = scope
-            row.category = category
+            # 抽取等自动写入未给出分类时，保留已有分类，避免把已归类习惯冲回未分类
+            row.category = category or row.category
             row.valid_until = valid_until
             row.updated_at = utcnow()
         await self._session.commit()

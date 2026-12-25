@@ -41,6 +41,17 @@ class MemoryExtractionItem(BaseModel):
     value_json: str | None = None
     confidence: float = Field(default=0.8, ge=0.0, le=1.0)
     scope: Literal["member", "home", "global"] = "member"
+    category: Literal[
+        "",
+        "member",
+        "lifestyle",
+        "routine",
+        "environment",
+        "space",
+        "event",
+        "device",
+        "energy",
+    ] = ""
 
 
 class MemoryExtraction(BaseModel):
