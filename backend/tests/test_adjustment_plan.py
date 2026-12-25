@@ -70,8 +70,9 @@ async def test_plan_readiness_grading_linkage(session) -> None:
     assert by_dim["light"]["grade"] == "L3" and by_dim["light"]["executable"] is False
     assert by_dim["climate_temp"]["grade"] == "L2a"
     assert by_dim["climate_temp"]["target_value"] == "26"
-    assert by_dim["curtain"]["grade"] == "L1"  # auto 才允许 L1
-    assert by_dim["curtain"]["timeout_default"] == "execute"
+    # 学习结果即使 auto 也不直接进 L1，最高 L2a（学习不扩大授权）
+    assert by_dim["curtain"]["grade"] == "L2a"
+    assert by_dim["curtain"]["executable"] is True
 
 
 async def test_plan_hard_rule_caps(session) -> None:

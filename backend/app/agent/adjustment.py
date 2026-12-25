@@ -91,9 +91,10 @@ async def build_adjustment_plan(
             l1_enabled=bool(context.get("l1_enabled", True)),
         )
         grade = decision["grade"]
-        # 场景默认档封顶：证据再足也不超过场景设计上限（L2b 场景不自动升 L1）
+        # 场景默认档封顶：证据再足也不超过场景设计上限（L2b 场景不自动升 L1）。
+        # 学习不能突破场景上限，因此不再对 readiness=auto 豁免。
         rank = {"L1": 0, "L2a": 1, "L2b": 2, "L3": 3}
-        if grade in rank and rank[grade] < rank[scene["default_grade"]] and readiness != "auto":
+        if grade in rank and rank[grade] < rank[scene["default_grade"]]:
             grade = scene["default_grade"]
         actions.append({
             "dimension": dimension,

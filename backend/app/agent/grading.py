@@ -77,9 +77,12 @@ def decide_grade(
     if feedback_count is not None and feedback_count < 3 and grade in ("L1", "L2a"):
         grade = "L2b"
         reasons.append("人的反馈不足 3 次，冷启动只确认")
-    if grade == "L1" and readiness is not None and readiness != "auto":
-        grade = "L2a" if (feedback_count is None or feedback_count >= 3) else "L2b"
-        reasons.append("readiness 未达 auto，不进 L1")
+    # 学习得到的习惯（带 readiness）不直接进 L1，无论证据多少：学习不扩大授权（V2.3 §10）。
+    # M0 期间 L1 关闭时，学习结果也不走 L2a 默认执行，直接 L2b。
+    if grade == "L1" and readiness is not None:
+        ok_feedback = feedback_count is None or feedback_count >= 3
+        grade = "L2a" if (ok_feedback and l1_enabled) else "L2b"
+        reasons.append("学习结果不直接进 L1，最高 L2a")
     if not signals_fresh and grade in ("L1", "L2a", "L2b"):
         grade = _cap(grade, "L2b") if grade != "L1" else "L2a"
         if feedback_count is not None and feedback_count < 3:

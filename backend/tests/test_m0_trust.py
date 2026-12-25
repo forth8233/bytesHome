@@ -159,6 +159,11 @@ def test_t7_cold_start_and_confidence_formula():
     assert decide_grade(0.9, "low", feedback_count=5, readiness="propose")["grade"] == "L2a"
     assert decide_grade(0.9, "low", feedback_count=5, readiness="auto",
                         l1_enabled=False)["grade"] == "L2b"
+    # 学习结果即使 auto 也不直接进 L1（学习不扩大授权）
+    assert decide_grade(0.9, "low", feedback_count=5, readiness="auto",
+                        l1_enabled=True)["grade"] == "L2a"
+    # 无 readiness（非学习来源）的高置信低代价仍可进 L1
+    assert decide_grade(0.9, "low", feedback_count=5, l1_enabled=True)["grade"] == "L1"
 
 
 class _Cfg:

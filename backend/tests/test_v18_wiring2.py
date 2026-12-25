@@ -154,7 +154,7 @@ def test_detect_scenes():
 
 async def test_trigger_routing_and_cooldown(factory):
     member, space = await _member_space(factory)
-    async with factory() as s:  # 灯光画像证据>=7 -> auto -> L1 待执行
+    async with factory() as s:  # 灯光画像证据>=7 -> auto，但学习结果不直接进 L1（最高 L2a）
         for i in range(7):
             await record_space_observation(s, space.id, "evening", "light", "on",
                                            now=datetime(2026, 12, 17, 19, 0) + timedelta(days=i))
@@ -165,14 +165,14 @@ async def test_trigger_routing_and_cooldown(factory):
     async with factory() as s:
         result = await evaluate_adjustment_triggers(s, now, ctx, proposal_service=svc)
     assert result["triggered"] == [{"scene_key": "arrive_home", "space_id": space.id}]
-    assert len(result["auto_execute"]) == 1
-    assert result["auto_execute"][0]["action"]["entity_id"] == "light.living_room"
+    # 学习结果不直接自动执行：不进 auto_execute，走待确认提案
+    assert result["auto_execute"] == []
     # 无画像的空调/窗帘只提醒记录
     assert {r["dimension"] for r in result["reminders"]} == {"climate_temp", "curtain"}
     async with factory() as s:
         proposals = (await s.scalars(select(Proposal))).all()
-    assert len(proposals) == 1 and proposals[0].status == "approved"
-    assert proposals[0].grade == "L1"
+    assert len(proposals) == 1 and proposals[0].status == "pending"
+    assert proposals[0].grade == "L2a"
     # 冷却期内不重复触发
     async with factory() as s:
         again = await evaluate_adjustment_triggers(
