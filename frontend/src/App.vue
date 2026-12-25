@@ -24,7 +24,6 @@ onMounted(async () => {
 
 const navItems = [
   { path: '/spaces', label: '空间' },
-  { path: '/cards', label: '待确认' },
   { path: '/chat', label: '聊天' },
   { path: '/goals', label: '目标与策略' },
   { path: '/habits', label: '习惯' },
