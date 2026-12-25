@@ -217,6 +217,137 @@ async def sync_ha_areas(session: AsyncSession, areas: list[dict[str, Any]],
     return {"synced": len(seen), "renamed": renamed, "conflicts": conflicts}
 
 
+async def plan_ha_import(session: AsyncSession, areas: list[dict[str, Any]],
+                         floors: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """只读：算出 HA 区域/楼层导入后会新建什么、跳过什么。不写库。
+
+    匹配只认 ha_area_id / ha_floor_id，不按名称猜测：
+    - 已关联的空间一律不动，名称也不覆盖；
+    - 名称相同但未关联的空间记为 name_conflict 并跳过，不静默关联、不建重复项；
+    - HA 里已不存在的关联空间只列入 missing_in_ha，不删除、不停用。
+    """
+    spaces = (await session.execute(select(Space))).scalars().all()
+    by_area = {s.ha_area_id: s for s in spaces if s.ha_area_id}
+    by_floor = {s.ha_floor_id: s for s in spaces
+                if s.space_type == "floor" and s.ha_floor_id}
+
+    def _aliases(raw: Any) -> list[str]:
+        return [str(item) for item in (raw or []) if str(item)]
+
+    def _clash(name: str, space_type: str) -> Space | None:
+        # 只在同类型空间里查重名：楼层与房间同名不算冲突
+        for s in spaces:
+            if s.name == name and s.space_type == space_type:
+                return s
+        return None
+
+    floor_rows: list[dict[str, Any]] = []
+    for floor in floors or []:
+        floor_id = str(floor.get("floor_id") or "")
+        if not floor_id:
+            continue
+        name = str(floor.get("name") or floor_id)
+        linked = by_floor.get(floor_id)
+        row: dict[str, Any] = {
+            "ha_floor_id": floor_id, "name": name,
+            "level": floor.get("level") if isinstance(floor.get("level"), int) else None,
+            "aliases": _aliases(floor.get("aliases")),
+            "status": "existing" if linked else "new",
+            "space_id": linked.id if linked else None, "conflict_space_id": None,
+        }
+        if linked is None:
+            clash = _clash(name, "floor")
+            if clash is not None:
+                row["status"], row["conflict_space_id"] = "name_conflict", clash.id
+        floor_rows.append(row)
+    floor_status = {r["ha_floor_id"]: r for r in floor_rows}
+
+    area_rows: list[dict[str, Any]] = []
+    for area in areas:
+        area_id = str(area.get("area_id") or "")
+        if not area_id:
+            continue
+        name = str(area.get("name") or area_id)
+        linked = by_area.get(area_id)
+        floor_id = str(area.get("floor_id") or "") or None
+        floor_row = floor_status.get(floor_id or "")
+        row = {
+            "ha_area_id": area_id, "name": name, "ha_floor_id": floor_id,
+            "floor_name": floor_row["name"] if floor_row else None,
+            "floor_status": floor_row["status"] if floor_row
+            else ("unknown" if floor_id else "none"),
+            "aliases": _aliases(area.get("aliases")),
+            "status": "existing" if linked else "new",
+            "space_id": linked.id if linked else None, "conflict_space_id": None,
+        }
+        if linked is None:
+            clash = _clash(name, "room")
+            if clash is not None:
+                row["status"], row["conflict_space_id"] = "name_conflict", clash.id
+        area_rows.append(row)
+
+    seen_areas = {r["ha_area_id"] for r in area_rows}
+    seen_floors = {r["ha_floor_id"] for r in floor_rows}
+    missing = [
+        {"kind": "area", "space_id": s.id, "name": s.name, "ha_id": s.ha_area_id}
+        for s in spaces if s.ha_area_id and s.ha_area_id not in seen_areas
+    ] + [
+        {"kind": "floor", "space_id": s.id, "name": s.name, "ha_id": s.ha_floor_id}
+        for s in spaces
+        if s.space_type == "floor" and s.ha_floor_id and s.ha_floor_id not in seen_floors
+    ]
+    statuses = [r["status"] for r in floor_rows] + [r["status"] for r in area_rows]
+    return {
+        "floors": floor_rows, "areas": area_rows, "missing_in_ha": missing,
+        "summary": {
+            "new_floors": sum(1 for r in floor_rows if r["status"] == "new"),
+            "new_areas": sum(1 for r in area_rows if r["status"] == "new"),
+            "existing": statuses.count("existing"),
+            "name_conflicts": statuses.count("name_conflict"),
+        },
+    }
+
+
+async def import_ha_areas(session: AsyncSession, areas: list[dict[str, Any]],
+                           floors: list[dict[str, Any]] | None = None,
+                           *, member_id: int | None = None) -> dict[str, Any]:
+    """按 plan_ha_import 的结果新建空间：楼层 → 房间（挂到对应楼层下）。
+
+    只新建，不修改已有空间；重复调用不会产生重复项。
+    """
+    plan = await plan_ha_import(session, areas, floors)
+    floor_space_ids = {r["ha_floor_id"]: r["space_id"]
+                       for r in plan["floors"] if r["status"] == "existing"}
+    created_floors: list[dict[str, Any]] = []
+    for row in plan["floors"]:
+        if row["status"] != "new":
+            continue
+        space = Space(name=row["name"], space_type="floor", physical=True,
+                      ha_floor_id=row["ha_floor_id"], aliases_json=_dumps(row["aliases"]))
+        session.add(space)
+        await session.flush()
+        floor_space_ids[row["ha_floor_id"]] = space.id
+        created_floors.append(serialize_space(space))
+    created_areas: list[dict[str, Any]] = []
+    for row in plan["areas"]:
+        if row["status"] != "new":
+            continue
+        parent_id = floor_space_ids.get(row["ha_floor_id"] or "")
+        space = Space(name=row["name"], space_type="room", physical=True,
+                      parent_space_id=parent_id, ha_area_id=row["ha_area_id"],
+                      ha_floor_id=row["ha_floor_id"], aliases_json=_dumps(row["aliases"]))
+        session.add(space)
+        await session.flush()
+        created_areas.append(serialize_space(space))
+    if created_floors or created_areas:
+        add_audit(session, member_id=member_id, action="space.ha_import",
+                  detail={"floors": len(created_floors), "areas": len(created_areas),
+                          "skipped_existing": plan["summary"]["existing"],
+                          "skipped_name_conflict": plan["summary"]["name_conflicts"]})
+    await session.commit()
+    return {**plan, "created": {"floors": created_floors, "areas": created_areas}}
+
+
 async def upsert_placement(session: AsyncSession, *, device_id: str, entity_id: str = "",
                            physical_space_id: int | None = None,
                            management_space_id: int | None = None,

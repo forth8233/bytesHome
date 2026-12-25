@@ -63,6 +63,20 @@ class HAAdapter:
             self.last_error = str(exc)
             logger.exception("ha.snapshot.failed")
 
+    async def list_areas_and_floors(self) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """实时向 HA 取区域/楼层注册表（不依赖启动时的缓存）。未连接时抛 HAClientError。"""
+        if self.ws is None or not self.ws.connected:
+            raise HAClientError("HA websocket is not connected")
+        areas = await self.ws.command("config/area_registry/list") or []
+        try:
+            floors = await self.ws.command("config/floor_registry/list") or []
+        except Exception:  # noqa: BLE001 - 旧版 HA 没有楼层注册表
+            floors = []
+        return (
+            [item for item in areas if isinstance(item, dict) and item.get("area_id")],
+            [item for item in floors if isinstance(item, dict) and item.get("floor_id")],
+        )
+
     async def resync(self) -> int:
         if self.rest is None:
             return 0

@@ -1,7 +1,12 @@
 <script setup>
 import { computed, onMounted, ref } from 'vue'
+import { useMessage } from 'naive-ui'
 
 import api, { errorMessage } from '../api'
+import { useAuthStore } from '../stores/auth'
+
+const auth = useAuthStore()
+const message = useMessage()
 
 const DOMAIN_ORDER = ['temperature', 'air', 'light', 'sound', 'safety', 'entertainment']
 const DOMAIN_LABELS = {
@@ -70,6 +75,11 @@ const PRECEDENCE_LABELS = {
   explicit_goal_over_profile: '显式目标优先于学习偏好',
   profile_hint_only: '仅有学习偏好，不能据此授权执行',
 }
+const IMPORT_STATUS = {
+  new: { label: '将新建', type: 'success' },
+  existing: { label: '已关联，跳过', type: 'default' },
+  name_conflict: { label: '同名未关联，跳过', type: 'warning' },
+}
 
 const spaces = ref([])
 const spacesLoading = ref(false)
@@ -82,6 +92,17 @@ const spaceState = ref(null)
 const environment = ref(null)
 const goals = ref([])
 let detailSeq = 0
+
+const importOpen = ref(false)
+const importLoading = ref(false)
+const importSubmitting = ref(false)
+const importError = ref('')
+const importPlan = ref(null)
+const importResult = ref(null)
+const importNewCount = computed(() => {
+  const summary = importPlan.value?.summary
+  return summary ? summary.new_floors + summary.new_areas : 0
+})
 
 // 按 parent_space_id 展平为带深度的列表；父级缺失或成环的空间不丢弃，落到顶层。
 const spaceTree = computed(() => {
@@ -235,6 +256,54 @@ function retryDetail() {
   if (selectedId.value != null) loadDetail(selectedId.value)
 }
 
+function importStatus(status) {
+  return IMPORT_STATUS[status] || { label: status, type: 'default' }
+}
+
+function importFloorText(row) {
+  if (row.floor_name) return row.floor_name
+  return row.floor_status === 'unknown' ? 'HA 里没有这个楼层' : '未分配楼层'
+}
+
+async function openImport() {
+  importOpen.value = true
+  importLoading.value = true
+  importError.value = ''
+  importPlan.value = null
+  importResult.value = null
+  try {
+    const { data } = await api.get('/spaces/ha-import/preview')
+    importPlan.value = data
+  } catch (error) {
+    importError.value = errorMessage(error)
+  } finally {
+    importLoading.value = false
+  }
+}
+
+async function confirmImport() {
+  importSubmitting.value = true
+  importError.value = ''
+  try {
+    const { data } = await api.post('/spaces/ha-import')
+    importResult.value = data.created
+    message.success(
+      `已导入：楼层 ${data.created.floors.length} 个、房间 ${data.created.areas.length} 个`,
+    )
+    try {
+      const { data: plan } = await api.get('/spaces/ha-import/preview')
+      importPlan.value = plan
+    } catch {
+      importPlan.value = null
+    }
+    await loadSpaces()
+  } catch (error) {
+    importError.value = errorMessage(error)
+  } finally {
+    importSubmitting.value = false
+  }
+}
+
 onMounted(loadSpaces)
 </script>
 
@@ -244,6 +313,15 @@ onMounted(loadSpaces)
     <p class="page-subtitle">
       以空间为单位看环境：没有配置传感器或目标的域如实标注「未配置」，不推断、不虚构状态。
     </p>
+
+    <div v-if="auth.isAdmin" class="page-actions">
+      <n-button size="small" type="primary" :loading="importLoading" @click="openImport">
+        从 HA 导入区域
+      </n-button>
+      <span class="muted">
+        只新建未关联的区域和楼层；已有空间不改名、不移动、不删除。
+      </span>
+    </div>
 
     <n-alert v-if="spacesError" type="error" title="空间列表加载失败" style="margin-bottom: 14px">
       <div>{{ spacesError }}</div>
@@ -460,6 +538,84 @@ onMounted(loadSpaces)
         </div>
       </div>
     </n-spin>
+
+    <n-modal
+      v-model:show="importOpen"
+      preset="card"
+      style="width: 720px"
+      title="从 Home Assistant 导入区域"
+    >
+      <n-spin :show="importLoading">
+        <n-alert v-if="importError" type="error" title="导入失败" style="margin-bottom: 12px">
+          {{ importError }}
+        </n-alert>
+        <n-alert
+          v-if="importResult"
+          type="success"
+          title="导入完成"
+          style="margin-bottom: 12px"
+        >
+          新建楼层 {{ importResult.floors.length }} 个、房间 {{ importResult.areas.length }} 个。
+        </n-alert>
+
+        <template v-if="importPlan">
+          <p class="import-summary">
+            将新建楼层 {{ importPlan.summary.new_floors }} 个、房间
+            {{ importPlan.summary.new_areas }} 个；已关联跳过
+            {{ importPlan.summary.existing }} 个；同名未关联跳过
+            {{ importPlan.summary.name_conflicts }} 个。
+          </p>
+
+          <n-alert
+            v-if="importPlan.missing_in_ha.length"
+            type="warning"
+            title="有空间关联的 HA 区域或楼层已不存在"
+            style="margin-bottom: 12px"
+          >
+            <div v-for="item in importPlan.missing_in_ha" :key="`${item.kind}-${item.space_id}`">
+              {{ item.name }}（{{ item.kind === 'area' ? '区域' : '楼层' }} {{ item.ha_id }}）
+            </div>
+            <div class="muted">导入不会删除或停用它们，需要你手动处理。</div>
+          </n-alert>
+
+          <h4>楼层</h4>
+          <p v-if="!importPlan.floors.length" class="muted">HA 没有楼层。</p>
+          <div v-for="row in importPlan.floors" :key="row.ha_floor_id" class="import-row">
+            <span class="import-name">{{ row.name }}</span>
+            <span class="mono muted">{{ row.ha_floor_id }}</span>
+            <n-tag size="tiny" :type="importStatus(row.status).type">
+              {{ importStatus(row.status).label }}
+            </n-tag>
+          </div>
+
+          <h4>区域</h4>
+          <p v-if="!importPlan.areas.length" class="muted">HA 没有区域。</p>
+          <div v-for="row in importPlan.areas" :key="row.ha_area_id" class="import-row">
+            <span class="import-name">{{ row.name }}</span>
+            <span class="mono muted">{{ row.ha_area_id }}</span>
+            <span class="muted">{{ importFloorText(row) }}</span>
+            <n-tag size="tiny" :type="importStatus(row.status).type">
+              {{ importStatus(row.status).label }}
+            </n-tag>
+          </div>
+        </template>
+        <p v-else-if="!importLoading && !importError" class="muted">没有可显示的导入预览。</p>
+      </n-spin>
+
+      <template #footer>
+        <n-space justify="end">
+          <n-button :disabled="importSubmitting" @click="importOpen = false">关闭</n-button>
+          <n-button
+            type="primary"
+            :loading="importSubmitting"
+            :disabled="importLoading || !importPlan || importNewCount === 0"
+            @click="confirmImport"
+          >
+            导入 {{ importNewCount }} 个空间
+          </n-button>
+        </n-space>
+      </template>
+    </n-modal>
   </div>
 </template>
 
@@ -469,6 +625,37 @@ onMounted(loadSpaces)
   grid-template-columns: 260px minmax(0, 1fr);
   gap: 14px;
   align-items: start;
+}
+
+.page-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.import-summary {
+  margin: 0 0 12px;
+  line-height: 1.6;
+}
+
+.import-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 0;
+  border-bottom: 1px solid rgba(128, 128, 128, 0.14);
+  font-size: 13px;
+}
+
+.import-row:last-of-type {
+  border-bottom: 0;
+}
+
+.import-name {
+  font-weight: 500;
 }
 
 .space-list {

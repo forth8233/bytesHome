@@ -8,8 +8,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 
 from app import spatial
-from app.api.deps import AdminUser, CurrentUser, DbSession
+from app.api.deps import AdminUser, CurrentUser, DbSession, HADep
 from app.db.models import Capability, EnvironmentGoal, EnvironmentPolicy, Member, Space
+from app.ha.adapter import HAAdapter
+from app.ha.client_rest import HAClientError
 
 router = APIRouter(prefix="/api", tags=["spatial-v23"])
 
@@ -56,6 +58,31 @@ async def list_spaces(user: CurrentUser, session: DbSession) -> dict[str, Any]:
 @router.post("/spaces")
 async def create_space(payload: SpaceIn, user: AdminUser, session: DbSession) -> dict[str, Any]:
     return await spatial.create_space(session, member_id=user.id, **payload.model_dump())
+
+
+async def _ha_areas(adapter: HAAdapter) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    try:
+        return await adapter.list_areas_and_floors()
+    except HAClientError as exc:
+        raise HTTPException(503, f"无法从 Home Assistant 读取区域：{exc}") from exc
+    except Exception as exc:  # noqa: BLE001 - HA 命令超时/失败一律按不可用处理，不返回半份数据
+        raise HTTPException(503, f"无法从 Home Assistant 读取区域：{exc}") from exc
+
+
+@router.get("/spaces/ha-import/preview")
+async def ha_import_preview(user: AdminUser, session: DbSession,
+                            adapter: HADep) -> dict[str, Any]:
+    """只读预览：导入会新建哪些空间、跳过哪些。不写库。"""
+    areas, floors = await _ha_areas(adapter)
+    return await spatial.plan_ha_import(session, areas, floors)
+
+
+@router.post("/spaces/ha-import")
+async def ha_import(user: AdminUser, session: DbSession,
+                    adapter: HADep) -> dict[str, Any]:
+    """从 HA 区域/楼层导入空间：只新建未关联的，已有空间不改名、不移动、不删除。"""
+    areas, floors = await _ha_areas(adapter)
+    return await spatial.import_ha_areas(session, areas, floors, member_id=user.id)
 
 
 @router.patch("/spaces/{space_id}")
