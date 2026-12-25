@@ -30,6 +30,8 @@ async function loadSection(section, url, params) {
 }
 
 const loadCost = () => loadSection(cost, '/stats/cost', { days: days.value })
+const refreshCost = () =>
+  loadSection(cost, '/stats/cost', { days: days.value, refresh: true })
 const loadReminders = () => loadSection(reminders, '/stats/reminders', { days: days.value })
 const loadShadow = () => loadSection(shadow, '/stats/shadow')
 const loadWeekly = () => loadSection(weekly, '/stats/weekly')
@@ -165,7 +167,7 @@ const reminderRows = computed(() => {
     ? perMember.map((entry, index) => [entry?.member_id ?? entry?.id ?? index, entry])
     : Object.entries(perMember)
   return entries.map(([key, entry]) => ({
-    key: String(key),
+    key: /^\d+$/.test(String(key)) ? `成员 #${key}` : String(key),
     median:
       entry && typeof entry === 'object'
         ? pick(entry, ['median', 'overall_median', 'reminder_median'])
@@ -236,6 +238,7 @@ onMounted(loadAll)
         <n-radio-button :value="28">近 28 天</n-radio-button>
       </n-radio-group>
       <n-button @click="loadAll">刷新</n-button>
+      <n-button size="small" :loading="cost.loading" @click="refreshCost">刷新单价</n-button>
       <span class="muted">天数切换影响成本与提醒中位数</span>
     </n-space>
 

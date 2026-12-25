@@ -17,6 +17,29 @@ class MultiNotifier:
     async def notify_proposal(self, member, proposal: dict[str, Any]) -> bool:
         return await self._run("notify_proposal", member, proposal)
 
+    async def notify_proposal_status(self, member, proposal: dict[str, Any]) -> dict[str, bool]:
+        """区分 provider_accepted 与 delivered（T21：API 成功不等于用户已收到）。
+
+        只有通道明确提供送达回执时才置 delivered=True；当前 HA/IM 通道都只能确认
+        供应商已接受，因此 delivered 恒为 False，提案不会被标成「已送达」。
+        """
+        accepted = False
+        delivered = False
+        for notifier in self._notifiers:
+            handler = getattr(notifier, "notify_proposal_status", None)
+            try:
+                if handler is not None:
+                    status = await handler(member, proposal)
+                    accepted = accepted or bool(status.get("accepted"))
+                    delivered = delivered or bool(status.get("delivered"))
+                else:
+                    legacy = getattr(notifier, "notify_proposal", None)
+                    if legacy is not None and await legacy(member, proposal):
+                        accepted = True
+            except Exception:  # noqa: BLE001 - 单通道失败不影响其它通道
+                logger.exception("notify.channel_status_failed")
+        return {"accepted": accepted, "delivered": delivered}
+
     async def notify_alert(
         self, member, *, entity_id: str, suggestion: str, risk_level: str = "high"
     ) -> bool:
@@ -82,6 +105,11 @@ class HANotifier:
             return False
         self._last_sent[member.id] = now
         return True
+
+    async def notify_proposal_status(self, member, proposal: dict[str, Any]) -> dict[str, bool]:
+        accepted = await self.notify_proposal(member, proposal)
+        # HA notify 服务无送达回执，只能确认已接受
+        return {"accepted": accepted, "delivered": False}
 
     async def notify_alert(
         self, member, *, entity_id: str, suggestion: str, risk_level: str = "high"

@@ -260,6 +260,57 @@ function removePreference(row) {
   })
 }
 
+async function exportMemberData() {
+  if (!memberId.value) return
+  try {
+    const { data } = await api.post(`/members/${memberId.value}/privacy/export`)
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = `member-${memberId.value}-data.json`
+    link.click()
+    URL.revokeObjectURL(url)
+    message.success('已导出该成员数据')
+  } catch (error) {
+    message.error(errorMessage(error))
+  }
+}
+
+function deleteMemberProfile() {
+  const name = selectedMember.value?.display_name || selectedMember.value?.username || '该成员'
+  dialog.warning({
+    title: '删除该成员画像数据',
+    content:
+      `将删除 ${name} 的偏好、反馈、会话消息、私有常识、提案与定时任务等个人数据，` +
+      '并写入审计日志。账号本身不会被删除。此操作不可恢复，确定继续？',
+    positiveText: '继续',
+    negativeText: '取消',
+    onPositiveClick: () => {
+      dialog.error({
+        title: '再次确认',
+        content: '删除后模型将不再记得这些数据，确定删除？',
+        positiveText: '确认删除',
+        negativeText: '返回',
+        onPositiveClick: async () => {
+          try {
+            const { data } = await api.post(`/members/${memberId.value}/privacy/delete`)
+            const deleted = data.deleted || {}
+            const total = Object.values(deleted).reduce(
+              (sum, value) => sum + Number(value || 0),
+              0,
+            )
+            message.success(`已删除该成员个人数据，共 ${total} 条`)
+            refreshAll()
+          } catch (error) {
+            message.error(errorMessage(error))
+          }
+        },
+      })
+    },
+  })
+}
+
 function purgeMemories() {
   const name = selectedMember.value?.display_name || selectedMember.value?.username || '该成员'
   dialog.warning({
@@ -292,10 +343,24 @@ function purgeMemories() {
   })
 }
 
+const FEEDBACK_EVENT_LABELS = {
+  proposal_rejected: '提案被拒绝',
+  proposal_approved: '提案被批准',
+  proposal_undone: '执行被撤销',
+  manual_reverted: '手动改回',
+}
+const FEEDBACK_DECISION_LABELS = {
+  rejected: '拒绝',
+  approved: '批准',
+  undone: '撤销',
+  accepted: '接受',
+}
 const feedbackColumns = [
-  { title: '事件类型', key: 'event_type', width: 110 },
+  { title: '事件类型', key: 'event_type', width: 110,
+    render: (row) => FEEDBACK_EVENT_LABELS[row.event_type] || row.event_type },
   { title: '动作签名', key: 'action_signature', width: 220, ellipsis: { tooltip: true } },
-  { title: '最近决定', key: 'decision', width: 100 },
+  { title: '最近决定', key: 'decision', width: 100,
+    render: (row) => FEEDBACK_DECISION_LABELS[row.decision] || row.decision || '—' },
   { title: '次数', key: 'count', width: 70 },
   {
     title: '连续拒绝',
@@ -344,8 +409,12 @@ onMounted(async () => {
       />
       <n-button :loading="loading || habitsLoading" @click="refreshAll">刷新</n-button>
       <span v-if="overview" class="muted">共 {{ totalHabits }} 条习惯/偏好</span>
+      <n-button :disabled="!memberId" @click="exportMemberData">导出该成员数据</n-button>
       <n-button type="error" secondary :disabled="!isAdmin" @click="purgeMemories">
         清空该成员记忆
+      </n-button>
+      <n-button type="error" ghost :disabled="!memberId" @click="deleteMemberProfile">
+        删除该成员画像数据
       </n-button>
       <span v-if="!isAdmin" class="muted">仅管理员可以清空记忆</span>
     </div>

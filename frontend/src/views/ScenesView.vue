@@ -11,6 +11,7 @@ const dialog = useDialog()
 const loading = ref(false)
 const overview = ref({ ha_scenes: [], scripts: [], automations: [] })
 const entities = ref([])
+const entitiesError = ref('')
 
 const editorOpen = ref(false)
 const editorSaving = ref(false)
@@ -47,11 +48,13 @@ async function load() {
 }
 
 async function loadEntities() {
+  entitiesError.value = ''
   try {
     const { data } = await api.get('/fastpath/voice/directory')
     entities.value = data.entities || []
   } catch (error) {
     entities.value = []
+    entitiesError.value = errorMessage(error)
   }
 }
 
@@ -371,9 +374,11 @@ const automationColumns = [
         <n-form-item label="场景标识">
           <n-input
             v-model:value="sceneId"
+            :disabled="sceneEditing"
             placeholder="英文/数字/下划线，例如 movie_time"
           />
         </n-form-item>
+        <n-alert v-if="entitiesError" type="warning" :bordered="false" style="margin-bottom: 10px">可选实体加载失败：{{ entitiesError }}</n-alert>
         <n-form-item label="快照实体">
           <n-select
             v-model:value="sceneEntities"

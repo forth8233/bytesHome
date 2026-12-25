@@ -315,9 +315,15 @@ def create_app() -> FastAPI:
     async def validation_exception_handler(
         _request: Request, exc: RequestValidationError
     ) -> JSONResponse:
+        errors = exc.errors()
+        first = errors[0] if errors else {}
+        loc = ".".join(str(part) for part in (first.get("loc") or ())
+                        if part not in ("body", "query", "path"))
+        reason = str(first.get("msg") or "validation error")
+        message = f"参数校验失败：{loc} {reason}".strip() if loc else f"参数校验失败：{reason}"
         return JSONResponse(
             status_code=422,
-            content={"code": 422, "message": "validation error", "detail": exc.errors()},
+            content={"code": 422, "message": message, "detail": errors},
         )
 
     @application.exception_handler(Exception)

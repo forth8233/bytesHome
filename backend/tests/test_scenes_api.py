@@ -257,7 +257,7 @@ def test_entity_outside_whitelist_is_rejected(client, auth_headers, ha) -> None:
         "/api/scenes/ha/scene.hui_jia/activate", headers=auth_headers
     )
 
-    assert response.status_code == 400
+    assert response.status_code == 403   # ActionGuard 拦截：白名单外实体
     assert "whitelist" in response.json()["message"]
 
 

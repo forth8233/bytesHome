@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useMessage } from 'naive-ui'
 
 import api, { errorMessage } from '../api'
@@ -76,6 +76,8 @@ const SOURCE_LABELS = {
   explicit_user: '你亲自设定',
   inferred_suggestion: '系统推断建议',
 }
+const ROOM_TYPE_LABELS = { normal: '普通', elderly: '老人房', child: '儿童房' }
+const PRIVACY_LABELS = { normal: '普通', private: '私密' }
 const PRECEDENCE_LABELS = {
   explicit_goal_over_profile: '显式目标优先于学习偏好',
   profile_hint_only: '仅有学习偏好，不能据此授权执行',
@@ -109,6 +111,23 @@ const importNewCount = computed(() => {
   return summary ? summary.new_floors + summary.new_areas : 0
 })
 
+const spaceModal = ref(false)
+const spaceSaving = ref(false)
+const spaceEditingId = ref(null)
+const spaceForm = reactive({
+  name: '',
+  space_type: 'room',
+  parent_space_id: null,
+  room_type: 'normal',
+  privacy_level: 'normal',
+  usage_type: '',
+  ha_area_id: '',
+})
+const spaceTypeOptions = Object.entries(SPACE_TYPE_LABELS).map(([value, label]) => ({
+  label,
+  value,
+}))
+
 // 按 parent_space_id 展平为带深度的列表；父级缺失或成环的空间不丢弃，落到顶层。
 const spaceTree = computed(() => {
   const byId = new Map(spaces.value.map((space) => [space.id, space]))
@@ -140,6 +159,14 @@ const spaceTree = computed(() => {
 
 const selectedSpace = computed(
   () => spaces.value.find((space) => space.id === selectedId.value) || null,
+)
+const parentSpaceOptions = computed(() =>
+  spaceTree.value
+    .filter(({ space }) => space.id !== spaceEditingId.value)
+    .map(({ space, depth }) => ({
+      label: `${'　'.repeat(depth)}${space.name}（${SPACE_TYPE_LABELS[space.space_type] || space.space_type}）`,
+      value: space.id,
+    })),
 )
 // 详情优先用 /state 返回的空间对象，接口部分失败时退回列表里的数据，不白屏。
 const detailSpace = computed(() => spaceState.value?.space || selectedSpace.value)
@@ -261,6 +288,81 @@ function retryDetail() {
   if (selectedId.value != null) loadDetail(selectedId.value)
 }
 
+function openCreateSpace() {
+  spaceEditingId.value = null
+  Object.assign(spaceForm, {
+    name: '',
+    space_type: 'room',
+    parent_space_id: null,
+    room_type: 'normal',
+    privacy_level: 'normal',
+    usage_type: '',
+    ha_area_id: '',
+  })
+  spaceModal.value = true
+}
+
+function openEditSpace(space) {
+  if (!space) return
+  spaceEditingId.value = space.id
+  Object.assign(spaceForm, {
+    name: space.name || '',
+    space_type: space.space_type || 'room',
+    parent_space_id: space.parent_space_id ?? null,
+    room_type: space.room_type || 'normal',
+    privacy_level: space.privacy_level || 'normal',
+    usage_type: space.usage_type || '',
+    ha_area_id: space.ha_area_id || '',
+  })
+  spaceModal.value = true
+}
+
+async function saveSpace() {
+  if (!spaceForm.name.trim()) {
+    message.warning('请填写空间名称')
+    return
+  }
+  spaceSaving.value = true
+  const payload = {
+    name: spaceForm.name.trim(),
+    space_type: spaceForm.space_type,
+    parent_space_id: spaceForm.parent_space_id ?? null,
+    room_type: spaceForm.room_type || 'normal',
+    privacy_level: spaceForm.privacy_level || 'normal',
+    usage_type: spaceForm.usage_type || '',
+    ha_area_id: spaceForm.ha_area_id.trim() || null,
+  }
+  try {
+    if (spaceEditingId.value != null) {
+      const { data } = await api.patch(`/spaces/${spaceEditingId.value}`, payload)
+      message.success('空间已更新')
+      selectedId.value = data.id
+    } else {
+      const { data } = await api.post('/spaces', payload)
+      message.success('空间已创建')
+      selectedId.value = data.id
+    }
+    spaceModal.value = false
+    await loadSpaces()
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    spaceSaving.value = false
+  }
+}
+
+async function decideGoal(goal, approve) {
+  try {
+    await api.post(
+      `/spaces/${selectedId.value}/goals/${goal.id}/${approve ? 'approve' : 'reject'}`,
+    )
+    message.success(approve ? '目标已确认生效' : '目标已拒绝')
+    if (selectedId.value != null) loadDetail(selectedId.value)
+  } catch (error) {
+    message.error(errorMessage(error))
+  }
+}
+
 function importStatus(status) {
   return IMPORT_STATUS[status] || { label: status, type: 'default' }
 }
@@ -320,7 +422,10 @@ onMounted(loadSpaces)
     </p>
 
     <div v-if="auth.isAdmin" class="page-actions">
-      <n-button size="small" type="primary" :loading="importLoading" @click="openImport">
+      <n-button size="small" type="primary" @click="openCreateSpace">
+        新建空间
+      </n-button>
+      <n-button size="small" :loading="importLoading" @click="openImport">
         从 HA 导入区域
       </n-button>
       <span class="muted">
@@ -394,6 +499,9 @@ onMounted(loadSpaces)
                     </n-tag>
                   </n-space>
                 </template>
+                <template v-if="auth.isAdmin" #header-extra>
+                  <n-button size="tiny" @click="openEditSpace(detailSpace)">编辑空间</n-button>
+                </template>
                 <n-descriptions label-placement="left" :column="3" size="small">
                   <n-descriptions-item label="类型">
                     {{ SPACE_TYPE_LABELS[detailSpace.space_type] || detailSpace.space_type || '—' }}
@@ -402,10 +510,10 @@ onMounted(loadSpaces)
                     {{ detailSpace.floor != null ? `${detailSpace.floor} 层` : '—' }}
                   </n-descriptions-item>
                   <n-descriptions-item label="房间类型">
-                    {{ detailSpace.room_type || '—' }}
+                    {{ ROOM_TYPE_LABELS[detailSpace.room_type] || detailSpace.room_type || '—' }}
                   </n-descriptions-item>
                   <n-descriptions-item label="隐私等级">
-                    {{ detailSpace.privacy_level || '—' }}
+                    {{ PRIVACY_LABELS[detailSpace.privacy_level] || detailSpace.privacy_level || '—' }}
                   </n-descriptions-item>
                   <n-descriptions-item label="用途">
                     {{ detailSpace.usage_type || '—' }}
@@ -553,6 +661,14 @@ onMounted(loadSpaces)
                         {{ (APPROVAL_LABELS[goal.approval_status] || {}).label || goal.approval_status }}
                       </n-tag>
                     </n-space>
+                    <n-space v-if="goal.approval_status === 'pending' && auth.isAdmin" :size="6">
+                      <n-button size="tiny" type="primary" @click="decideGoal(goal, true)">
+                        确认生效
+                      </n-button>
+                      <n-button size="tiny" type="error" ghost @click="decideGoal(goal, false)">
+                        拒绝
+                      </n-button>
+                    </n-space>
                   </div>
                 </div>
               </n-card>
@@ -639,10 +755,61 @@ onMounted(loadSpaces)
         </n-space>
       </template>
     </n-modal>
+
+    <n-modal v-model:show="spaceModal" preset="card" style="width: 620px" :title="spaceEditingId != null ? '编辑空间' : '新建空间'">
+      <n-form label-placement="top" :show-feedback="false">
+        <div class="space-form-grid">
+          <n-form-item label="空间名称">
+            <n-input v-model:value="spaceForm.name" placeholder="如：客厅" />
+          </n-form-item>
+          <n-form-item label="类型">
+            <n-select v-model:value="spaceForm.space_type" :options="spaceTypeOptions" />
+          </n-form-item>
+          <n-form-item label="上级空间">
+            <n-select
+              v-model:value="spaceForm.parent_space_id"
+              :options="parentSpaceOptions"
+              clearable
+              placeholder="不挂在上级下"
+            />
+          </n-form-item>
+          <n-form-item label="房间类型">
+            <n-select
+              v-model:value="spaceForm.room_type"
+              :options="[
+                { label: '普通', value: 'normal' },
+                { label: '老人房', value: 'elderly' },
+                { label: '儿童房', value: 'child' },
+              ]"
+            />
+          </n-form-item>
+          <n-form-item label="隐私等级">
+            <n-input v-model:value="spaceForm.privacy_level" placeholder="normal / private" />
+          </n-form-item>
+          <n-form-item label="用途">
+            <n-input v-model:value="spaceForm.usage_type" placeholder="如：卧室 / 书房" />
+          </n-form-item>
+          <n-form-item label="HA 区域 ID（可选）">
+            <n-input v-model:value="spaceForm.ha_area_id" placeholder="与 Home Assistant 区域关联，唯一" />
+          </n-form-item>
+        </div>
+        <div class="form-actions">
+          <n-button type="primary" :loading="spaceSaving" @click="saveSpace">
+            {{ spaceEditingId != null ? '保存修改' : '创建空间' }}
+          </n-button>
+        </div>
+      </n-form>
+    </n-modal>
   </div>
 </template>
 
 <style scoped>
+.space-form-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0 14px;
+}
+
 .spaces-layout {
   display: grid;
   grid-template-columns: 260px minmax(0, 1fr);

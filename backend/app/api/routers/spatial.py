@@ -1,12 +1,13 @@
 """V2.3 第 15 章 API：空间/环境/能力/成员/策略。无绕过 ActionGuard 的代理。"""
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import structlog
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app import spatial
 from app.api.deps import AdminUser, CurrentUser, DbSession, HADep
@@ -41,6 +42,10 @@ class GoalIn(BaseModel):
     deadband: float = 0
     priority: int = 50
     source: str = "explicit_user"
+    applicable_activity: list[str] = Field(default_factory=list)
+    applicable_time_windows: list[str] = Field(default_factory=list)
+    member_scope: list[int] = Field(default_factory=list)
+    expires_at: datetime | None = None
 
 
 class PolicyIn(BaseModel):
@@ -51,6 +56,7 @@ class PolicyIn(BaseModel):
     allowed_actions: list[str] = Field(default_factory=list)
     time_windows: list[str] = Field(default_factory=list)
     max_frequency_per_day: int = 0
+    expires_at: datetime | None = None
 
 
 @router.get("/spaces")
@@ -97,12 +103,32 @@ async def patch_space(space_id: int, payload: dict[str, Any], user: AdminUser,
 
 
 @router.get("/spaces/{space_id}/state")
-async def space_state(space_id: int, user: CurrentUser, session: DbSession) -> dict[str, Any]:
+async def space_state(space_id: int, user: CurrentUser, session: DbSession,
+                      adapter: HADep) -> dict[str, Any]:
     space = await session.get(Space, space_id)
     if space is None:
         raise HTTPException(404, "space not found")
-    return {"space": spatial.serialize_space(space), "occupancy": "unknown",
-            "note": "无可信实时信号时为 unknown，不推断无人"}
+    states: list[dict[str, Any]] = []
+    area_of = getattr(getattr(adapter, "registry", None), "area_of", None)
+    try:
+        rest = getattr(adapter, "rest", None)
+        if rest is not None:
+            states = await rest.get_states()
+    except Exception as exc:  # noqa: BLE001 - 状态读取失败退化为 unknown
+        logger.warning("spatial.state_unavailable", space_id=space_id, error=str(exc))
+    derived = spatial.derive_space_occupancy(space, states, area_of)
+    return {"space": spatial.serialize_space(space), **derived}
+
+
+async def _ensure_capabilities(session: Any, adapter: HAAdapter) -> None:
+    """能力目录为空时从 HA 状态/注册表同步一次（生产写入方）。"""
+    count = await session.scalar(select(func.count()).select_from(Capability))
+    if count:
+        return
+    try:
+        await spatial.sync_capabilities_from_adapter(session, adapter)
+    except Exception as exc:  # noqa: BLE001 - 能力同步失败不阻断环境评估
+        logger.warning("spatial.capability_sync_failed", error=str(exc))
 
 
 async def _space_observations(adapter: HAAdapter, space: Space | None) -> dict[str, Any]:
@@ -125,6 +151,7 @@ async def _space_observations(adapter: HAAdapter, space: Space | None) -> dict[s
 async def space_environment(space_id: int, user: CurrentUser,
                             session: DbSession, adapter: HADep) -> dict[str, Any]:
     space = await session.get(Space, space_id)
+    await _ensure_capabilities(session, adapter)
     observations = await _space_observations(adapter, space)
     return await spatial.space_environment_summary(session, space_id, observations)
 
@@ -143,6 +170,7 @@ async def space_domains(space_id: int, user: CurrentUser, session: DbSession,
 async def domain_assessment(space_id: int, domain: str, user: CurrentUser,
                             session: DbSession, adapter: HADep) -> dict[str, Any]:
     space = await session.get(Space, space_id)
+    await _ensure_capabilities(session, adapter)
     observations = await _space_observations(adapter, space)
     return await spatial.assess_domain(
         session, space_id, domain, observations.get(domain, {}), shadow=True)
@@ -168,6 +196,20 @@ async def create_goal(space_id: int, payload: GoalIn, user: CurrentUser,
                                      **payload.model_dump())
 
 
+@router.post("/spaces/{space_id}/goals/{goal_id}/approve")
+async def approve_goal(space_id: int, goal_id: int, user: CurrentUser,
+                       session: DbSession) -> dict[str, Any]:
+    return await spatial.decide_goal_approval(
+        session, space_id, goal_id, True, member_id=user.id)
+
+
+@router.post("/spaces/{space_id}/goals/{goal_id}/reject")
+async def reject_goal(space_id: int, goal_id: int, user: CurrentUser,
+                      session: DbSession) -> dict[str, Any]:
+    return await spatial.decide_goal_approval(
+        session, space_id, goal_id, False, member_id=user.id)
+
+
 @router.post("/spaces/{space_id}/goals/{goal_id}/disable")
 async def disable_goal(space_id: int, goal_id: int, user: CurrentUser,
                        session: DbSession) -> dict[str, Any]:
@@ -190,16 +232,19 @@ async def list_policies(user: CurrentUser, session: DbSession) -> dict[str, Any]
 
 @router.post("/environment/proposals")
 async def environment_proposal(payload: dict[str, Any], user: CurrentUser,
-                               request: Request, session: DbSession) -> dict[str, Any]:
+                               request: Request, session: DbSession,
+                               adapter: HADep) -> dict[str, Any]:
     service = getattr(request.app.state, "proposal_service", None)
     if service is None:
         raise HTTPException(503, "proposal service unavailable")
+    await _ensure_capabilities(session, adapter)
     observations = {}
     for metric, value in (payload.get("observations") or {}).items():
         observations[metric] = {"value": value}
     return await spatial.create_environment_proposal(
         session, service, space_id=int(payload["space_id"]),
-        domain=str(payload["domain"]), observations=observations, member_id=user.id)
+        domain=str(payload["domain"]), observations=observations, member_id=user.id,
+        activity=(payload.get("activity") or None))
 
 
 @router.post("/proposals/{proposal_id}/confirm")
@@ -216,20 +261,39 @@ async def create_policy(payload: PolicyIn, user: CurrentUser,
     return await spatial.create_policy(session, member=user, **payload.model_dump())
 
 
+async def _require_policy_owner(policy_id: int, user: Member, session: DbSession):
+    policy = await session.get(EnvironmentPolicy, policy_id)
+    if policy is None:
+        raise HTTPException(404, "policy not found")
+    if user.role != "admin" and policy.created_by != user.id:
+        raise HTTPException(403, "只能操作自己创建的策略")
+    return policy
+
+
 @router.post("/policies/{policy_id}/pause")
 async def pause_policy(policy_id: int, user: CurrentUser, session: DbSession) -> dict[str, Any]:
+    await _require_policy_owner(policy_id, user, session)
     return await spatial.set_policy_status(session, policy_id, "paused", member_id=user.id)
 
 
 @router.post("/policies/{policy_id}/revoke")
 async def revoke_policy(policy_id: int, user: CurrentUser, session: DbSession) -> dict[str, Any]:
+    await _require_policy_owner(policy_id, user, session)
     return await spatial.set_policy_status(session, policy_id, "revoked", member_id=user.id)
 
 
 @router.get("/capabilities")
-async def list_capabilities(user: CurrentUser, session: DbSession) -> dict[str, Any]:
+async def list_capabilities(user: CurrentUser, session: DbSession,
+                            adapter: HADep) -> dict[str, Any]:
+    await _ensure_capabilities(session, adapter)
     rows = (await session.execute(select(Capability).order_by(Capability.id))).scalars().all()
     return {"items": [spatial.serialize_capability(c) for c in rows]}
+
+
+@router.post("/capabilities/sync")
+async def sync_capabilities(user: AdminUser, session: DbSession,
+                            adapter: HADep) -> dict[str, Any]:
+    return await spatial.sync_capabilities_from_adapter(session, adapter)
 
 
 @router.get("/devices/{device_id}/capabilities")

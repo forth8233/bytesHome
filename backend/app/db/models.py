@@ -400,6 +400,11 @@ class AutoPolicy(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     event_type: Mapped[str] = mapped_column(String(64))
     action_signature: Mapped[str] = mapped_column(String(64))
+    # 展示用元数据：签名仍用于精确匹配，刷新页面后不再丢失可读字段
+    domain: Mapped[str] = mapped_column(String(32), default="")
+    service: Mapped[str] = mapped_column(String(32), default="")
+    entity_id: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    data_json: Mapped[str] = mapped_column(Text, default="{}")
     enabled: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = _ts()
 

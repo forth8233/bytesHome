@@ -212,8 +212,15 @@ class Reasoner:
         if self._notifier is not None and member_id is not None:
             member = await self._load_member(member_id)
             if member is not None:
-                delivered = await self._notifier.notify_proposal(member, record)
-                await self._proposals.mark_notify_delivered(record["id"], bool(delivered))
+                status_handler = getattr(self._notifier, "notify_proposal_status", None)
+                if status_handler is not None:
+                    status = await status_handler(member, record)
+                    delivered = bool(status.get("delivered"))
+                else:
+                    # 旧通道没有回执能力：API 接受只算 provider_accepted，不算送达（T21）
+                    await self._notifier.notify_proposal(member, record)
+                    delivered = False
+                await self._proposals.mark_notify_delivered(record["id"], delivered)
 
     async def _try_auto_allow(
         self, event: ProcessedEvent, guard, trace_id: str, member_id: int | None

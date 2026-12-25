@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 
 import yaml
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Request, status
 from pydantic import BaseModel, Field
 
 from app.api.deps import AdminUser, ConfigDep, DbSession, HADep
@@ -270,9 +270,13 @@ async def delete_ha_scene(
 
 @router.post("/ha/{entity_id}/activate")
 async def activate_ha_scene(
-    entity_id: str, user: AdminUser, session: DbSession, adapter: HADep
+    entity_id: str, user: AdminUser, session: DbSession, adapter: HADep,
+    request: Request,
 ) -> dict[str, Any]:
-    await _call(adapter, "scene", "turn_on", {"entity_id": entity_id})
+    await _guarded_call(
+        adapter, getattr(request.app.state, "action_guard", None),
+        user=user, source="scene_api", domain="scene", service="turn_on",
+        entity_id=entity_id, data={"entity_id": entity_id})
     add_audit(
         session,
         member_id=user.id,
@@ -285,9 +289,13 @@ async def activate_ha_scene(
 
 @router.post("/scripts/{entity_id}/activate")
 async def activate_script(
-    entity_id: str, user: AdminUser, session: DbSession, adapter: HADep
+    entity_id: str, user: AdminUser, session: DbSession, adapter: HADep,
+    request: Request,
 ) -> dict[str, Any]:
-    await _call(adapter, "script", "turn_on", {"entity_id": entity_id})
+    await _guarded_call(
+        adapter, getattr(request.app.state, "action_guard", None),
+        user=user, source="scene_api", domain="script", service="turn_on",
+        entity_id=entity_id, data={"entity_id": entity_id})
     add_audit(
         session,
         member_id=user.id,
@@ -296,6 +304,23 @@ async def activate_script(
     )
     await session.commit()
     return {"activated": True, "entity_id": entity_id}
+
+
+async def _guarded_call(
+    adapter: HAAdapter, guard: Any, *, user: Any, source: str, domain: str,
+    service: str, entity_id: str, data: dict[str, Any],
+) -> None:
+    """场景/脚本激活必须经 ActionGuard（白名单、参数、成员权限），不再直连设备。"""
+    if guard is not None:
+        checked = await guard.check(
+            [{"domain": domain, "service": service,
+              "entity_id": entity_id, "data": data}],
+            member=user, source=source)
+        if not checked.passed:
+            raise HTTPException(
+                status.HTTP_403_FORBIDDEN,
+                "; ".join(checked.reasons)[:300] or "action guard rejected")
+    await _call(adapter, domain, service, data)
 
 
 async def _call(

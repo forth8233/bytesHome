@@ -215,3 +215,15 @@ def test_pricing_report_marks_local_model_zero() -> None:
     assert report["models"][0]["source"] == "local"
     assert report["models"][0]["input"] == 0.0
     assert report["providers"] == []
+
+
+async def test_notifier_separates_provider_accepted_from_delivered() -> None:
+    from app.notify.notifier import MultiNotifier
+
+    class LegacyNotifier:
+        async def notify_proposal(self, member, proposal):
+            return True
+
+    notifier = MultiNotifier(LegacyNotifier())
+    status = await notifier.notify_proposal_status(None, {"id": 1})
+    assert status == {"accepted": True, "delivered": False}

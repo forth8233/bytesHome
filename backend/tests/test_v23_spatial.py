@@ -137,6 +137,11 @@ async def test_m4_gap_to_proposal_confirm_chain(session):
         member_id=member.id)
     assert result["created"] and calls["grade"] == "L2b"
     assert calls["timeout_default"] == "skip" and calls["actions"]
+    # 环境调节动作保留方向与目标值（不再固定 turn_on + 空参数）
+    action = calls["actions"][0]
+    assert action["service"] == "set_temperature"
+    assert action["data"]["temperature"] == 25.0
+    assert action["target_value"] == 25.0 and action["direction"] == "decrease"
 
 
 async def test_m5_policy_and_coordination(session):
@@ -220,3 +225,71 @@ def test_v23_api_spaces_and_capabilities(client, auth_headers):
     policy_id = resp.json()["id"]
     resp = client.post(f"/api/policies/{policy_id}/revoke", headers=auth_headers)
     assert resp.json()["status"] == "revoked"
+
+
+async def test_goal_scope_and_inferred_approval(session):
+    member = await _member(session, "scope_user")
+    room = await spatial.create_space(session, name="书房")
+    goal = await spatial.create_goal(
+        session, space_id=room["id"], domain="temperature", metric="temperature",
+        target_min=22, target_max=25, applicable_activity=["work"],
+        applicable_time_windows=["08:00-10:00"], member_scope=[member.id],
+        member_id=member.id)
+    from datetime import datetime
+    in_window = datetime(2026, 12, 25, 9, 0)
+    resolved = await spatial.resolve_active_goals(
+        session, room["id"], "temperature", now=in_window,
+        activity="work", member_id=member.id)
+    assert [g["id"] for g in resolved["goals"]] == [goal["id"]]
+    assert (await spatial.resolve_active_goals(
+        session, room["id"], "temperature", now=in_window,
+        activity="sleep", member_id=member.id))["goals"] == []
+    assert (await spatial.resolve_active_goals(
+        session, room["id"], "temperature", now=in_window,
+        activity="work", member_id=member.id + 999))["goals"] == []
+    assert (await spatial.resolve_active_goals(
+        session, room["id"], "temperature", now=datetime(2026, 12, 25, 12, 0),
+        activity="work", member_id=member.id))["goals"] == []
+
+    inferred = await spatial.create_goal(
+        session, space_id=room["id"], domain="temperature", metric="temperature",
+        target_value=24, source="inferred_suggestion")
+    assert inferred["approval_status"] == "pending"
+    approved = await spatial.decide_goal_approval(
+        session, room["id"], inferred["id"], True, member_id=member.id)
+    assert approved["approval_status"] == "approved" and approved["version"] == 2
+    with pytest.raises(HTTPException) as exc:  # 已处理的待确认目标不能重复确认
+        await spatial.decide_goal_approval(session, room["id"], inferred["id"], False)
+    assert exc.value.status_code == 422
+
+
+async def test_ha_area_id_is_unique_per_space(session):
+    await spatial.create_space(session, name="客厅A", ha_area_id="living_a")
+    with pytest.raises(HTTPException) as exc:
+        await spatial.create_space(session, name="客厅B", ha_area_id="living_a")
+    assert exc.value.status_code == 422
+    other = await spatial.create_space(session, name="客厅C")
+    with pytest.raises(HTTPException):
+        await spatial.update_space(session, other["id"], ha_area_id="living_a")
+
+
+async def test_space_occupancy_is_derived_from_motion_sensors(session):
+    from datetime import datetime
+    room = await spatial.create_space(session, name="有传感器房间",
+                                      ha_area_id="area_occ")
+    space = await session.get(Space, room["id"])
+    now = datetime(2026, 12, 25, 12, 0)
+    unknown = spatial.derive_space_occupancy(space, [], lambda eid: "area_occ", now=now)
+    assert unknown["occupancy"] == "unknown" and unknown["sensors_seen"] == 0
+    states = [{
+        "entity_id": "binary_sensor.room_motion",
+        "state": "on",
+        "attributes": {"device_class": "motion"},
+        "last_changed": "2026-12-25T11:58:00",
+    }]
+    occupied = spatial.derive_space_occupancy(space, states, lambda eid: "area_occ", now=now)
+    assert occupied["occupancy"] == "occupied"
+    states[0]["state"] = "off"
+    states[0]["last_changed"] = "2026-12-25T10:00:00"
+    idle = spatial.derive_space_occupancy(space, states, lambda eid: "area_occ", now=now)
+    assert idle["occupancy"] == "possibly_empty"

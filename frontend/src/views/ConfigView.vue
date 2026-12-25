@@ -3,6 +3,7 @@ import { computed, h, onMounted, reactive, ref } from 'vue'
 import { NButton, NSelect, NSpace, NSwitch, NTag, NDynamicTags, useDialog, useMessage } from 'naive-ui'
 
 import api, { errorMessage } from '../api'
+import { formatTime as formatTimeUtil } from '../utils'
 import { useAuthStore } from '../stores/auth'
 
 const auth = useAuthStore()
@@ -12,6 +13,10 @@ const isAdmin = computed(() => auth.isAdmin)
 
 const tab = ref('ha')
 const saving = ref(false)
+const savingKey = ref('')
+function savingFor(key) {
+  return saving.value && savingKey.value === key
+}
 
 const ha = reactive({ base_url: '', token: '', test: true, connected: false, token_set: false })
 const llm = reactive({
@@ -28,7 +33,6 @@ const llm = reactive({
   fallback_api_key: '',
 })
 const providers = ref({})
-const llmAvailable = ref(true)
 
 const globalForm = reactive({
   active_reasoning_enabled: true,
@@ -85,12 +89,10 @@ const aliasForm = reactive({
   can_control: true,
 })
 
-// 自动策略（auto_policy）：后端只存 event_type + action_signature + enabled。
-// 服务/实体/参数等语义字段仅在后端签名，前端在本次会话内按签名缓存一份用于回显。
+// 自动策略（auto_policy）：后端保存签名并回传 domain/service/entity_id/data 展示字段。
 const autoPolicies = ref([])
 const autoPolicyLoading = ref(false)
 const autoPolicyModal = ref(false)
-const autoPolicyMeta = reactive({}) // key: action_signature -> {event_type, domain, service, entity_id, data}
 const autoPolicyForm = reactive({
   event_type: 'state_changed',
   domain: '',
@@ -875,6 +877,7 @@ function removeFeishuInstance(index) {
 }
 
 async function saveFeishuChannels() {
+  savingKey.value = 'feishu'
   saving.value = true
   try {
     const instances = feishuInstances.value.map((item) => {
@@ -901,6 +904,7 @@ async function saveFeishuChannels() {
 }
 
 async function reloadChannels() {
+  savingKey.value = 'reloadChannels'
   saving.value = true
   try {
     const { data } = await api.post('/channels/feishu/reload')
@@ -916,6 +920,7 @@ async function reloadChannels() {
 }
 
 async function saveAsrConfig() {
+  savingKey.value = 'asr'
   saving.value = true
   try {
     const payload = {
@@ -974,6 +979,7 @@ async function saveIdentity() {
     message.warning('请先选择绑定成员')
     return
   }
+  savingKey.value = 'identity'
   saving.value = true
   try {
     if (identityForm.id) {
@@ -1025,16 +1031,13 @@ async function loadAutoPolicies() {
   autoPolicyLoading.value = true
   try {
     const { data } = await api.get('/auto-policies')
-    const items = (data.items || []).map((item) => {
-      const meta = autoPolicyMeta[item.action_signature]
-      return {
-        ...item,
-        domain: meta?.domain || '',
-        service: meta?.service || '',
-        entity_id: meta?.entity_id || '',
-        params: meta?.data || {},
-      }
-    })
+    const items = (data.items || []).map((item) => ({
+      ...item,
+      domain: item.domain || '',
+      service: item.service || '',
+      entity_id: item.entity_id || '',
+      params: item.data || {},
+    }))
     autoPolicies.value = items
   } catch (error) {
     message.error(errorMessage(error))
@@ -1080,15 +1083,7 @@ async function saveAutoPolicy() {
       data: data && Object.keys(data).length ? data : null,
       enabled: autoPolicyForm.enabled,
     }
-    const { data: resp } = await api.post('/auto-policies', payload)
-    // 缓存语义字段以便回显
-    autoPolicyMeta[resp.item.action_signature] = {
-      event_type: payload.event_type,
-      domain,
-      service,
-      entity_id: payload.entity_id,
-      data,
-    }
+    await api.post('/auto-policies', payload)
     autoPolicyModal.value = false
     message.success('自动放行策略已新增')
     await loadAutoPolicies()
@@ -1097,19 +1092,38 @@ async function saveAutoPolicy() {
   }
 }
 
-async function toggleAutoPolicy(row, value) {
+async function applyToggleAutoPolicy(row, value) {
   try {
     await api.patch(`/auto-policies/${row.id}`, { enabled: value })
     message.success(value ? '已启用' : '已停用')
     await loadAutoPolicies()
   } catch (error) {
     message.error(errorMessage(error))
+    await loadAutoPolicies()
   }
 }
 
+function toggleAutoPolicy(row, value) {
+  if (!value) {
+    applyToggleAutoPolicy(row, false)
+    return
+  }
+  const target = `${row.domain}.${row.service} ${row.entity_id || ''}`.trim()
+  dialog.warning({
+    title: '启用自动放行',
+    content:
+      `启用后，匹配「${row.event_type}」（${target || row.action_signature}）的提案` +
+      '将通过 ActionGuard 后跳过人工确认直接执行，不再询问你。确定启用吗？',
+    positiveText: '启用自动放行',
+    negativeText: '取消',
+    onPositiveClick: () => applyToggleAutoPolicy(row, true),
+  })
+}
+
 function removeAutoPolicy(row) {
-  const meta = autoPolicyMeta[row.action_signature]
-  const label = meta ? `${meta.domain}.${meta.service} ${meta.entity_id || ''}` : row.action_signature
+  const label = row.domain
+    ? `${row.domain}.${row.service} ${row.entity_id || ''}`
+    : row.action_signature
   dialog.warning({
     title: '删除自动放行策略',
     content: `确认删除「${label}」？删除后该动作将回落到人工确认。`,
@@ -1127,6 +1141,15 @@ function removeAutoPolicy(row) {
   })
 }
 
+async function loadRagStatus() {
+  try {
+    const { data } = await api.get('/rag/status')
+    ragStatus.value = data
+  } catch {
+    ragStatus.value = null
+  }
+}
+
 async function loadAll() {
   if (!isAdmin.value) return
   const results = await Promise.allSettled([
@@ -1141,6 +1164,7 @@ async function loadAll() {
     loadEmbedding(),
     loadAccumulation(),
     loadRagEntries(),
+    loadRagStatus(),
   ])
   for (const result of results) {
     if (result.status === 'rejected') message.error(errorMessage(result.reason))
@@ -1148,6 +1172,7 @@ async function loadAll() {
 }
 
 async function saveHa() {
+  savingKey.value = 'ha'
   saving.value = true
   try {
     const payload = { base_url: ha.base_url, test: ha.test }
@@ -1174,6 +1199,7 @@ function onProviderChange(value) {
 }
 
 async function saveLlm() {
+  savingKey.value = 'llm'
   saving.value = true
   try {
     const payload = {
@@ -1312,6 +1338,7 @@ function embeddingLeaveShared() {
 }
 
 async function saveEmbedding() {
+  savingKey.value = 'embedding'
   saving.value = true
   try {
     const payload = {
@@ -1372,6 +1399,7 @@ async function loadAccumulation() {
 }
 
 async function saveAccumulation() {
+  savingKey.value = 'accumulation'
   saving.value = true
   try {
     const payload = {
@@ -1485,20 +1513,35 @@ async function runRagTest() {
   }
 }
 
+function parseJsonObject(text, label) {
+  const value = JSON.parse(text || '{}')
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${label}必须是 JSON 对象`)
+  }
+  return value
+}
+
+function finiteNumber(value, label) {
+  const parsed = Number(value)
+  if (!Number.isFinite(parsed)) throw new Error(`${label}必须为数字`)
+  return parsed
+}
+
 async function saveGlobal() {
+  savingKey.value = 'global'
   saving.value = true
   try {
     const payload = {
       active_reasoning_enabled: globalForm.active_reasoning_enabled,
-      proposal_timeout_seconds: Number(globalForm.proposal_timeout_seconds),
-      proposal_dedupe_seconds: Number(globalForm.proposal_dedupe_seconds),
-      feedback_cooldown_seconds: Number(globalForm.feedback_cooldown_seconds),
-      feedback_reject_threshold: Number(globalForm.feedback_reject_threshold),
-      notify_min_interval_seconds: Number(globalForm.notify_min_interval_seconds),
-      llm_rate_limit_per_minute: Number(globalForm.llm_rate_limit_per_minute),
-      debounce_seconds: JSON.parse(globalForm.debounce_seconds || '{}'),
-      storm_limit: JSON.parse(globalForm.storm_limit || '{}'),
-      retention: JSON.parse(globalForm.retention || '{}'),
+      proposal_timeout_seconds: finiteNumber(globalForm.proposal_timeout_seconds, '提案超时'),
+      proposal_dedupe_seconds: finiteNumber(globalForm.proposal_dedupe_seconds, '提案去重时间'),
+      feedback_cooldown_seconds: finiteNumber(globalForm.feedback_cooldown_seconds, '反馈冷却时间'),
+      feedback_reject_threshold: finiteNumber(globalForm.feedback_reject_threshold, '连续拒绝阈值'),
+      notify_min_interval_seconds: finiteNumber(globalForm.notify_min_interval_seconds, '通知最小间隔'),
+      llm_rate_limit_per_minute: finiteNumber(globalForm.llm_rate_limit_per_minute, 'LLM 限速'),
+      debounce_seconds: parseJsonObject(globalForm.debounce_seconds, '去抖设置'),
+      storm_limit: parseJsonObject(globalForm.storm_limit, '风暴限制'),
+      retention: parseJsonObject(globalForm.retention, '数据保留策略'),
       fast_path: {
         enabled: globalForm.fast_path_enabled,
         state_max_age_seconds: Number(globalForm.fast_path_state_max_age_seconds),
@@ -1509,7 +1552,7 @@ async function saveGlobal() {
         ),
         voice_enabled: globalForm.voice_enabled,
         voice_max_group_actions: Number(globalForm.voice_max_group_actions),
-        voice_default_steps: JSON.parse(globalForm.voice_default_steps || '{}'),
+        voice_default_steps: parseJsonObject(globalForm.voice_default_steps, '语音默认步长'),
         voice_terminal_floor_id: globalForm.voice_terminal_floor_id || '',
         voice_terminal_area_id: globalForm.voice_terminal_area_id || '',
       },
@@ -1517,16 +1560,24 @@ async function saveGlobal() {
     await api.post('/config/global', payload)
     message.success('全局设置已保存')
   } catch (error) {
-    message.error(error instanceof SyntaxError ? '嵌套字段不是合法 JSON' : errorMessage(error))
+    message.error(
+      error instanceof SyntaxError
+        ? '嵌套字段不是合法 JSON'
+        : errorMessage(error),
+    )
   } finally {
     saving.value = false
   }
 }
 
 async function saveWhitelist() {
+  savingKey.value = 'whitelist'
   saving.value = true
   try {
-    const payload = JSON.parse(whitelistText.value || '{}')
+    const payload = parseJsonObject(whitelistText.value, '白名单')
+    if (!payload.entities || !payload.services) {
+      throw new Error('白名单必须包含 entities 和 services 字段')
+    }
     const { data } = await api.post('/config/whitelist', payload)
     message.success(`已保存，当前可见实体 ${data.visible_entities} 个`)
     await loadWhitelist()
@@ -1578,7 +1629,7 @@ async function saveMember() {
   }
 }
 
-async function toggleMember(member, enabled) {
+async function applyToggleMember(member, enabled) {
   try {
     await api.put(`/members/${member.id}`, { enabled })
     member.enabled = enabled
@@ -1586,6 +1637,21 @@ async function toggleMember(member, enabled) {
     member.enabled = !enabled
     message.error(errorMessage(error))
   }
+}
+
+function toggleMember(member, enabled) {
+  if (enabled) {
+    applyToggleMember(member, true)
+    return
+  }
+  const name = member.display_name || member.username
+  dialog.warning({
+    title: '停用成员',
+    content: `停用「${name}」后，该账号将无法登录和使用管家，也不再接收通知。确定停用吗？`,
+    positiveText: '停用',
+    negativeText: '取消',
+    onPositiveClick: () => applyToggleMember(member, false),
+  })
 }
 
 function openDeleteMember(member) {
@@ -1751,10 +1817,7 @@ async function openVersions(row) {
 
 function formatDateTime(value) {
   if (!value) return '—'
-  const d = new Date(value)
-  if (Number.isNaN(d.getTime())) return value
-  const pad = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return formatTimeUtil(value) || value
 }
 
 function changedByName(row) {
@@ -2621,7 +2684,7 @@ onMounted(loadAll)
               <n-checkbox v-model:checked="ha.test">保存前测试连接</n-checkbox>
             </n-space>
             <div class="form-actions">
-              <n-button type="primary" :loading="saving" @click="saveHa">保存并重连</n-button>
+              <n-button type="primary" :loading="savingFor('ha')" @click="saveHa">保存并重连</n-button>
             </div>
           </n-card>
         </n-tab-pane>
@@ -2699,7 +2762,7 @@ onMounted(loadAll)
           </n-card>
 
           <div class="form-actions">
-            <n-button type="primary" :loading="saving" @click="saveLlm">保存 LLM 配置</n-button>
+            <n-button type="primary" :loading="savingFor('llm')" @click="saveLlm">保存 LLM 配置</n-button>
             <span class="muted">模型返回的 JSON 会经过校验，失败自动重试一次并切换备用模型。</span>
           </div>
         </n-tab-pane>
@@ -2801,7 +2864,7 @@ onMounted(loadAll)
               <n-input v-model:value="globalForm.retention" type="textarea" class="mono" :rows="5" />
             </n-form-item>
             <div class="form-actions">
-              <n-button type="primary" :loading="saving" @click="saveGlobal">保存全局设置</n-button>
+              <n-button type="primary" :loading="savingFor('global')" @click="saveGlobal">保存全局设置</n-button>
             </div>
           </n-card>
         </n-tab-pane>
@@ -2813,7 +2876,7 @@ onMounted(loadAll)
             </p>
             <n-input v-model:value="whitelistText" type="textarea" class="mono" :rows="22" />
             <div class="form-actions">
-              <n-button type="primary" :loading="saving" @click="saveWhitelist">保存白名单</n-button>
+              <n-button type="primary" :loading="savingFor('whitelist')" @click="saveWhitelist">保存白名单</n-button>
             </div>
           </n-card>
         </n-tab-pane>
@@ -3059,7 +3122,7 @@ onMounted(loadAll)
         <n-tab-pane name="channels" tab="消息渠道">
           <n-card size="small" title="语音识别（飞书语音消息转文字）" style="margin-bottom: 14px">
             <template #header-extra>
-              <n-button type="primary" size="small" :loading="saving" @click="saveAsrConfig">
+              <n-button type="primary" size="small" :loading="savingFor('asr')" @click="saveAsrConfig">
                 保存语音识别
               </n-button>
             </template>
@@ -3107,10 +3170,10 @@ onMounted(loadAll)
             <template #header-extra>
               <n-space size="small">
                 <n-button size="small" @click="addFeishuInstance">新增应用</n-button>
-                <n-button type="primary" size="small" :loading="saving" @click="saveFeishuChannels">
+                <n-button type="primary" size="small" :loading="savingFor('feishu')" @click="saveFeishuChannels">
                   保存并重连
                 </n-button>
-                <n-button size="small" :loading="saving" @click="reloadChannels">
+                <n-button size="small" :loading="savingFor('reloadChannels')" @click="reloadChannels">
                   重新加载
                 </n-button>
               </n-space>
@@ -3241,7 +3304,7 @@ onMounted(loadAll)
         <n-tab-pane name="rag" tab="常识库(RAG)">
           <n-card size="small" title="Embedding 设置">
             <template #header-extra>
-              <n-button type="primary" size="small" :loading="saving" @click="saveEmbedding">
+              <n-button type="primary" size="small" :loading="savingFor('embedding')" @click="saveEmbedding">
                 保存设置
               </n-button>
             </template>
@@ -3349,7 +3412,7 @@ onMounted(loadAll)
 
           <n-card size="small" title="自动积累" style="margin-top: 14px">
             <template #header-extra>
-              <n-button type="primary" size="small" :loading="saving" @click="saveAccumulation">
+              <n-button type="primary" size="small" :loading="savingFor('accumulation')" @click="saveAccumulation">
                 保存设置
               </n-button>
             </template>
@@ -3410,6 +3473,14 @@ onMounted(loadAll)
           </n-card>
 
           <n-card size="small" title="常识条目" style="margin-top: 14px">
+            <p v-if="ragStatus" class="muted" style="margin: 0 0 10px">
+              常识库状态：{{ ragStatus.enabled ? '已启用' : '未启用' }}，
+              共 {{ ragStatus.total }} 条（启用 {{ ragStatus.enabled_count }} 条），
+              向量维度 {{ ragStatus.embedding_dim }}，模型 {{ ragStatus.provider }} · {{ ragStatus.model }}
+              <template v-if="ragStatus.last_embed_error">
+                ；最近错误：{{ ragStatus.last_embed_error }}
+              </template>
+            </p>
             <n-space align="center" :wrap="true" style="margin-bottom: 12px">
               <n-input
                 v-model:value="ragKeyword"
@@ -3602,7 +3673,7 @@ onMounted(loadAll)
       <template #footer>
         <n-space justify="end">
           <n-button @click="identityModal = false">取消</n-button>
-          <n-button type="primary" :loading="saving" @click="saveIdentity">保存</n-button>
+          <n-button type="primary" :loading="savingFor('identity')" @click="saveIdentity">保存</n-button>
         </n-space>
       </template>
     </n-modal>

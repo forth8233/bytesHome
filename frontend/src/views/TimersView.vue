@@ -15,6 +15,7 @@ const message = useMessage()
 const dialog = useDialog()
 
 const loading = ref(false)
+const loadError = ref('')
 const tasks = ref([])
 const runs = ref([])
 
@@ -36,9 +37,18 @@ const TASK_STATUS = {
   cancelled: 'warning',
   failed: 'error',
 }
+const TASK_STATUS_LABELS = {
+  pending: '待执行',
+  ok: '已完成',
+  fired: '已执行',
+  cancelled: '已取消',
+  failed: '失败',
+}
+const RUN_STATUS_LABELS = { ok: '成功', failed: '失败', skipped: '跳过' }
 
 async function load() {
   loading.value = true
+  loadError.value = ''
   try {
     const [tasksRes, runsRes] = await Promise.all([
       api.get('/timers'),
@@ -47,7 +57,9 @@ async function load() {
     tasks.value = tasksRes.data.items || []
     runs.value = runsRes.data.items || []
   } catch (error) {
-    message.error(errorMessage(error))
+    loadError.value = errorMessage(error)
+    tasks.value = []
+    runs.value = []
   } finally {
     loading.value = false
   }
@@ -129,7 +141,7 @@ const taskColumns = [
       h(
         NTag,
         { size: 'small', type: TASK_STATUS[row.status] || 'default' },
-        { default: () => row.status },
+        { default: () => TASK_STATUS_LABELS[row.status] || row.status },
       ),
   },
   {
@@ -160,7 +172,7 @@ const runColumns = [
       h(
         NTag,
         { size: 'small', type: RUN_STATUS[row.status] || 'default' },
-        { default: () => row.status },
+        { default: () => RUN_STATUS_LABELS[row.status] || row.status },
       ),
   },
   {
@@ -192,6 +204,11 @@ onMounted(load)
       <n-button :loading="loading" @click="load">刷新</n-button>
     </n-space>
 
+    <n-alert v-if="loadError" type="error" title="定时任务加载失败" style="margin-bottom: 14px">
+      {{ loadError }}
+      <n-button size="small" style="margin-left: 10px" @click="load">重试</n-button>
+    </n-alert>
+
     <n-card size="small" title="进行中的定时" style="margin-bottom: 14px">
       <n-data-table
         v-if="tasks.length"
@@ -203,7 +220,7 @@ onMounted(load)
         :row-key="(row) => row.id"
         size="small"
       />
-      <div v-else class="muted">还没有已设置的定时。</div>
+      <div v-else-if="!loadError && !loading" class="muted">还没有已设置的定时。</div>
     </n-card>
 
     <n-card size="small" title="执行记录">
@@ -217,7 +234,7 @@ onMounted(load)
         :row-key="(row) => row.id"
         size="small"
       />
-      <div v-else class="muted">暂无执行记录。</div>
+      <div v-else-if="!loadError && !loading" class="muted">暂无执行记录。</div>
     </n-card>
   </div>
 </template>

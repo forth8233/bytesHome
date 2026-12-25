@@ -58,6 +58,10 @@ class AutoPolicyService:
         row = AutoPolicy(
             event_type=(event_type or "").strip()[:64],
             action_signature=action_signature,
+            domain=(domain or "").strip()[:32],
+            service=(service or "").strip()[:32],
+            entity_id=(entity_id or "").strip()[:160] or None,
+            data_json=json.dumps(dict(data or {}), ensure_ascii=False),
             enabled=enabled,
         )
         async with self._session_factory() as session:
@@ -87,10 +91,18 @@ class AutoPolicyService:
 
     @staticmethod
     def _to_dict(row: AutoPolicy) -> dict[str, Any]:
+        try:
+            data = json.loads(row.data_json or "{}")
+        except (TypeError, ValueError):
+            data = {}
         return {
             "id": row.id,
             "event_type": row.event_type,
             "action_signature": row.action_signature,
+            "domain": row.domain or "",
+            "service": row.service or "",
+            "entity_id": row.entity_id or None,
+            "data": data if isinstance(data, dict) else {},
             "enabled": row.enabled,
             "created_at": row.created_at.isoformat() if row.created_at else None,
         }

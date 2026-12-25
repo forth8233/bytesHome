@@ -20,7 +20,7 @@ async function submit() {
   loading.value = true
   try {
     await auth.login(form.username, form.password)
-    router.replace('/chat')
+    router.replace('/')
   } catch (error) {
     message.error(errorMessage(error))
   } finally {

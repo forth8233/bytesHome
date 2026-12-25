@@ -10,6 +10,7 @@ import TimersView from './views/TimersView.vue'
 import SpacesView from './views/SpacesView.vue'
 import GoalsPoliciesView from './views/GoalsPoliciesView.vue'
 import StatsView from './views/StatsView.vue'
+import AuditView from './views/AuditView.vue'
 
 const router = createRouter({
   history: createWebHistory(),
@@ -18,9 +19,10 @@ const router = createRouter({
     { path: '/', redirect: '/spaces' },
     { path: '/chat', component: ChatView },
     { path: '/proposals', component: ProposalsView },
-    { path: '/scenes', component: ScenesView },
+    { path: '/scenes', component: ScenesView, meta: { adminOnly: true } },
     { path: '/timers', component: TimersView },
-    { path: '/config', component: ConfigView },
+    { path: '/audit', component: AuditView, meta: { adminOnly: true } },
+    { path: '/config', component: ConfigView, meta: { adminOnly: true } },
     { path: '/memories', component: MemoriesView },
     { path: '/spaces', component: SpacesView },
     { path: '/goals', component: GoalsPoliciesView },
@@ -36,6 +38,15 @@ router.beforeEach((to) => {
   const authenticated = Boolean(localStorage.getItem('ha_access'))
   if (to.path !== '/login' && !authenticated) return '/login'
   if (to.path === '/login' && authenticated) return '/'
+  if (to.meta?.adminOnly && authenticated) {
+    let role = ''
+    try {
+      role = JSON.parse(localStorage.getItem('ha_user') || 'null')?.role || ''
+    } catch {
+      role = ''
+    }
+    if (role !== 'admin') return '/spaces'
+  }
   return true
 })
 

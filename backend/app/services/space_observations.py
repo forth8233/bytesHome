@@ -20,6 +20,13 @@ DEVICE_CLASS_METRICS: dict[str, str] = {
     "volatile_organic_compounds": "voc",
     "illuminance": "illuminance",
 }
+BINARY_SAFETY_METRICS: dict[str, str] = {
+    "smoke": "smoke",
+    "gas": "gas",
+    "moisture": "water_leak",
+    "door": "door",
+    "window": "window",
+}
 _INVALID = {"unknown", "unavailable", "", "none"}
 
 
@@ -67,28 +74,40 @@ def collect_space_observations(
     best: dict[str, dict[str, Any]] = {}
     for state in states or []:
         entity_id = str(state.get("entity_id") or "")
-        if not entity_id.startswith("sensor."):
+        is_sensor = entity_id.startswith("sensor.")
+        is_binary = entity_id.startswith("binary_sensor.")
+        if not (is_sensor or is_binary):
             continue
         in_area = bool(area_id and area_of is not None and area_of(entity_id) == area_id)
         if not in_area and not _prefix_matches(entity_id, prefix):
             continue
         attrs = state.get("attributes") or {}
-        metric = DEVICE_CLASS_METRICS.get(str(attrs.get("device_class") or "").lower())
-        if metric is None:
-            continue
+        device_class = str(attrs.get("device_class") or "").lower()
         raw = state.get("state")
         if raw is None or str(raw).strip().lower() in _INVALID:
             continue
-        try:
-            value = float(raw)
-        except (TypeError, ValueError):
-            continue
-        unit = str(attrs.get("unit_of_measurement") or "").strip()
-        if metric == "temperature":
-            converted = _temperature_c(value, unit)
-            if converted is None:
+        if is_binary:
+            metric = BINARY_SAFETY_METRICS.get(device_class)
+            if metric is None:
                 continue
-            value, unit = converted
+            flag = str(raw).strip().lower()
+            if flag not in ("on", "off"):
+                continue
+            value, unit = (1.0 if flag == "on" else 0.0), ""
+        else:
+            metric = DEVICE_CLASS_METRICS.get(device_class)
+            if metric is None:
+                continue
+            try:
+                value = float(raw)
+            except (TypeError, ValueError):
+                continue
+            unit = str(attrs.get("unit_of_measurement") or "").strip()
+            if metric == "temperature":
+                converted = _temperature_c(value, unit)
+                if converted is None:
+                    continue
+                value, unit = converted
         observed_at = _parse_ts(
             state.get("last_reported") or state.get("last_updated") or state.get("last_changed")
         )

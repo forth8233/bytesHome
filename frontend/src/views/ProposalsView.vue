@@ -14,9 +14,6 @@ const pending = ref([])
 const pendingTotal = ref(0)
 const pendingLoading = ref(false)
 const pendingError = ref('')
-// 逐项勾选仅作确认清单：{ [proposalId]: boolean[] }，默认全选。
-// 后端 approve 为整卡执行，不支持只执行其中几项（见 confirmApprove 的诚实提示）。
-const checked = ref({})
 
 // ---- 全部提案：可筛选、分页；历史记录与撤销从这里进入 ----
 const items = ref([])
@@ -95,11 +92,6 @@ function hasData(action) {
   return action.data && typeof action.data === 'object' && Object.keys(action.data).length > 0
 }
 
-function uncheckedCount(item) {
-  const list = checked.value[item.id] || []
-  return list.filter((value) => !value).length
-}
-
 function setBusy(key, value) {
   busy.value = { ...busy.value, [key]: value }
 }
@@ -113,15 +105,6 @@ async function loadPending() {
     })
     pending.value = data.items || []
     pendingTotal.value = data.total ?? pending.value.length
-    // 刷新时保留已有勾选，避免实时事件把用户正在做的勾选清空
-    const next = {}
-    for (const item of pending.value) {
-      const previous = checked.value[item.id]
-      next[item.id] = (item.actions || []).map((_, index) =>
-        previous && previous[index] !== undefined ? previous[index] : true,
-      )
-    }
-    checked.value = next
   } catch (error) {
     pendingError.value = errorMessage(error)
   } finally {
@@ -204,21 +187,6 @@ async function doCancel(item) {
 }
 
 function confirmApprove(item) {
-  const unchecked = uncheckedCount(item)
-  if (unchecked > 0) {
-    // 诚实文案：勾选不改变执行范围，后端只能整卡执行或整卡拒绝。
-    dialog.warning({
-      title: '不能只执行勾选的几项',
-      content:
-        `你取消勾选了 ${unchecked} 项，但后端按整卡执行，不支持只执行其中几项。` +
-        '如果不想执行被取消勾选的动作，只能整卡拒绝；' +
-        '如果可以接受整卡执行，请返回并重新勾选全部动作。',
-      positiveText: '整卡拒绝',
-      negativeText: '返回重新勾选',
-      onPositiveClick: () => doReject(item),
-    })
-    return
-  }
   dialog.warning({
     title: '确认执行',
     content: `将整卡执行这 ${(item.actions || []).length} 项动作，且不会自动重试。`,
@@ -495,18 +463,17 @@ onMounted(() => {
 
         <div v-if="(item.actions || []).length" class="action-list">
           <div v-for="(action, index) in item.actions" :key="index" class="action-row">
-            <n-checkbox v-model:checked="checked[item.id][index]">
+            <div class="action-main">
               {{ actionLabel(action) }}
               <span class="muted">{{ actionService(action) }}</span>
               <span v-if="action.entity_id && action.item_name" class="muted">
                 {{ action.entity_id }}
               </span>
-            </n-checkbox>
+            </div>
             <pre v-if="hasData(action)" class="json-view action-data">{{ pretty(action.data) }}</pre>
           </div>
           <p class="muted checklist-note">
-            勾选仅作确认清单：后端按整卡执行，不支持只执行其中几项。取消勾选后点「确认执行」，
-            会提示整卡拒绝或重新勾选。
+            确认后按整卡执行以上全部动作，不支持只执行其中几项。
           </p>
         </div>
         <p v-else class="muted">这张卡没有设备动作。</p>
@@ -531,9 +498,6 @@ onMounted(() => {
             今晚别管
           </n-button>
           <n-button quaternary @click="openExplain(item)">为什么这么做</n-button>
-          <span v-if="uncheckedCount(item)" class="muted">
-            已取消勾选 {{ uncheckedCount(item) }} 项
-          </span>
         </n-space>
       </n-card>
     </n-spin>
@@ -723,8 +687,12 @@ onMounted(() => {
   border-bottom: 1px solid rgba(128, 128, 128, 0.1);
 }
 
+.action-main {
+  line-height: 1.6;
+}
+
 .action-data {
-  margin: 6px 0 2px 24px;
+  margin: 6px 0 2px 0;
 }
 
 .checklist-note {

@@ -143,3 +143,26 @@ def test_api_environment_includes_sensor_observations(client, auth_headers, monk
                         headers=auth_headers)
     assert single.status_code == 200, single.text
     assert single.json()["observations"]
+
+
+def test_collect_binary_safety_sensor_observations():
+    from types import SimpleNamespace
+    from app.services.space_observations import collect_space_observations
+
+    space = SimpleNamespace(ha_area_id="area_safety", entity_prefix="")
+    states = [
+        {"entity_id": "binary_sensor.kitchen_smoke", "state": "on",
+         "attributes": {"device_class": "smoke"},
+         "last_changed": "2026-12-25T10:00:00Z"},
+        {"entity_id": "binary_sensor.kitchen_door", "state": "off",
+         "attributes": {"device_class": "door"},
+         "last_changed": "2026-12-25T10:00:00Z"},
+        {"entity_id": "binary_sensor.motion_only", "state": "on",
+         "attributes": {"device_class": "motion"}},
+    ]
+    out = collect_space_observations(
+        space, states, lambda entity_id: "area_safety")
+    safety = out["safety"]
+    assert safety["smoke"]["value"] == 1.0
+    assert safety["door"]["value"] == 0.0
+    assert "motion_only" not in str(safety)

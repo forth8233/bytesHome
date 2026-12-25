@@ -7,6 +7,7 @@ import api, { errorMessage } from '../api'
 import { formatTime, pretty } from '../utils'
 
 const message = useMessage()
+const RISK_LABELS = { high: '高风险', medium: '中风险', low: '低风险' }
 const router = useRouter()
 
 // 渠道名可能是 feishu / feishu_2 / feishu_3 …，只要以 feishu 开头都算飞书来源
@@ -80,6 +81,13 @@ async function removeSession(item) {
   } catch (error) {
     message.error(errorMessage(error))
   }
+}
+
+function onEnter(event) {
+  // 中文输入法选词回车不发送
+  if (event.isComposing || event.keyCode === 229) return
+  event.preventDefault()
+  send()
 }
 
 async function send() {
@@ -291,7 +299,7 @@ onMounted(loadSessions)
             >
               <div>
                 <n-tag size="small" type="error">
-                  {{ entry.proposal.risk_level }} 风险
+                  {{ RISK_LABELS[entry.proposal.risk_level] || entry.proposal.risk_level }} 风险
                 </n-tag>
                 <span style="margin-left: 8px">{{ entry.proposal.entity_id }}</span>
               </div>
@@ -347,7 +355,7 @@ onMounted(loadSessions)
           :autosize="{ minRows: 1, maxRows: 6 }"
           placeholder="告诉管家你想做什么…"
           :disabled="sending"
-          @keydown.enter.exact.prevent="send"
+          @keydown.enter.exact="onEnter"
         />
         <n-button type="primary" :loading="sending" @click="send">发送</n-button>
       </div>

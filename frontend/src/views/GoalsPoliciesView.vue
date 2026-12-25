@@ -65,6 +65,11 @@ const SOURCE_LABELS = {
   explicit_user: '你亲自设定',
   inferred_suggestion: '系统推断建议',
 }
+const POLICY_SOURCE_LABELS = {
+  user: '用户主动创建',
+  learning: '学习',
+  llm: '模型',
+}
 const POLICY_STATUS_LABELS = {
   active: { label: '生效中', type: 'success' },
   paused: { label: '已暂停', type: 'warning' },
@@ -96,7 +101,22 @@ const goalForm = reactive({
 })
 const goalSaving = ref(false)
 
+const policyForm = reactive({
+  name: '',
+  space_ids: [],
+  domains: [],
+  capability_types: [],
+  allowed_actions: [],
+  time_windows: [],
+  max_frequency_per_day: 0,
+})
+const policySaving = ref(false)
+
 const domainOptions = DOMAIN_ORDER.map((domain) => ({
+  label: DOMAIN_LABELS[domain],
+  value: domain,
+}))
+const policyDomainOptions = DOMAIN_ORDER.map((domain) => ({
   label: DOMAIN_LABELS[domain],
   value: domain,
 }))
@@ -302,6 +322,56 @@ function confirmDisableGoal(goal) {
   })
 }
 
+async function decideGoal(goal, approve) {
+  try {
+    await api.post(
+      `/spaces/${selectedSpaceId.value}/goals/${goal.id}/${approve ? 'approve' : 'reject'}`,
+    )
+    message.success(approve ? '目标已确认生效' : '目标已拒绝')
+    loadGoals(selectedSpaceId.value)
+  } catch (error) {
+    message.error(errorMessage(error))
+  }
+}
+
+async function createPolicy() {
+  if (!policyForm.name.trim()) {
+    message.warning('请填写策略名称')
+    return
+  }
+  if (!policyForm.domains.length && !policyForm.capability_types.length) {
+    message.warning('至少选择环境域或填写能力类型')
+    return
+  }
+  policySaving.value = true
+  try {
+    await api.post('/policies', {
+      name: policyForm.name.trim(),
+      space_ids: policyForm.space_ids,
+      domains: policyForm.domains,
+      capability_types: policyForm.capability_types,
+      allowed_actions: policyForm.allowed_actions,
+      time_windows: policyForm.time_windows,
+      max_frequency_per_day: Number(policyForm.max_frequency_per_day || 0),
+    })
+    message.success('策略已创建')
+    Object.assign(policyForm, {
+      name: '',
+      space_ids: [],
+      domains: [],
+      capability_types: [],
+      allowed_actions: [],
+      time_windows: [],
+      max_frequency_per_day: 0,
+    })
+    loadPolicies()
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    policySaving.value = false
+  }
+}
+
 function confirmPolicyAction(policy, kind) {
   const isPause = kind === 'pause'
   dialog.warning({
@@ -408,15 +478,25 @@ onMounted(() => {
                     {{ (APPROVAL_LABELS[goal.approval_status] || {}).label || goal.approval_status }}
                   </n-tag>
                 </n-space>
-                <n-button
-                  v-if="goal.approval_status !== 'disabled'"
-                  size="tiny"
-                  type="error"
-                  ghost
-                  @click="confirmDisableGoal(goal)"
-                >
-                  停用
-                </n-button>
+                <n-space :size="6">
+                  <template v-if="goal.approval_status === 'pending'">
+                    <n-button size="tiny" type="primary" @click="decideGoal(goal, true)">
+                      确认生效
+                    </n-button>
+                    <n-button size="tiny" type="error" ghost @click="decideGoal(goal, false)">
+                      拒绝
+                    </n-button>
+                  </template>
+                  <n-button
+                    v-else-if="goal.approval_status !== 'disabled'"
+                    size="tiny"
+                    type="error"
+                    ghost
+                    @click="confirmDisableGoal(goal)"
+                  >
+                    停用
+                  </n-button>
+                </n-space>
               </div>
             </div>
           </n-spin>
@@ -501,9 +581,56 @@ onMounted(() => {
       </template>
 
       <n-alert type="info" :bordered="false" style="margin-bottom: 14px">
-        策略只能由你亲自创建，学习不会自动生成或扩大策略。这里只能暂停或撤销已有策略，
-        暂停与撤销都会立即收回它授权的自动动作范围。
+        策略只能由你亲自创建，学习不会自动生成或扩大策略。
+        暂停与撤销都会立即收回它授权的自动动作范围；未接入执行链的策略不会自动执行设备动作。
       </n-alert>
+
+      <h4 class="section-title">新建策略</h4>
+      <p class="muted form-hint">
+        留空的字段表示不限定。策略必须由你主动创建，可随时暂停或撤销。
+      </p>
+      <n-form label-placement="top" :show-feedback="false" style="margin-bottom: 18px">
+        <div class="form-grid">
+          <n-form-item label="策略名称">
+            <n-input v-model:value="policyForm.name" placeholder="如：晚间温度调节" />
+          </n-form-item>
+          <n-form-item label="每日上限（0=不限）">
+            <n-input-number v-model:value="policyForm.max_frequency_per_day" :min="0" :precision="0" style="width: 100%" />
+          </n-form-item>
+        </div>
+        <div class="form-grid">
+          <n-form-item label="适用空间（不选=全部）">
+            <n-select
+              v-model:value="policyForm.space_ids"
+              :options="spaceOptions"
+              multiple
+              placeholder="全部空间"
+            />
+          </n-form-item>
+          <n-form-item label="环境域（不选=全部）">
+            <n-select
+              v-model:value="policyForm.domains"
+              :options="policyDomainOptions"
+              multiple
+              placeholder="全部环境域"
+            />
+          </n-form-item>
+        </div>
+        <n-form-item label="能力类型（如 temperature.set_target，可留空）">
+          <n-dynamic-tags v-model:value="policyForm.capability_types" />
+        </n-form-item>
+        <n-form-item label="允许动作（如 set_temperature，可留空）">
+          <n-dynamic-tags v-model:value="policyForm.allowed_actions" />
+        </n-form-item>
+        <n-form-item label="时段（HH:MM-HH:MM，如 18:00-23:00，可留空）">
+          <n-dynamic-tags v-model:value="policyForm.time_windows" />
+        </n-form-item>
+        <div class="form-actions">
+          <n-button type="primary" :loading="policySaving" @click="createPolicy">
+            新建策略
+          </n-button>
+        </div>
+      </n-form>
 
       <n-alert v-if="policiesError" type="error" title="策略列表加载失败">
         <div>{{ policiesError }}</div>
@@ -529,7 +656,7 @@ onMounted(() => {
                 >
                   {{ (POLICY_STATUS_LABELS[policy.status] || {}).label || policy.status }}
                 </n-tag>
-                <span class="muted">来源 {{ policy.source || '—' }}</span>
+                <span class="muted">来源 {{ POLICY_SOURCE_LABELS[policy.source] || policy.source || '—' }}</span>
               </n-space>
               <n-descriptions
                 label-placement="left"

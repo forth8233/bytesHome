@@ -4,7 +4,7 @@ import { createDiscreteApi } from 'naive-ui'
 import { darkTheme } from 'naive-ui'
 import { useRoute, useRouter } from 'vue-router'
 
-import api from './api.js'
+import api, { errorMessage } from './api.js'
 import { useAuthStore } from './stores/auth'
 
 const auth = useAuthStore()
@@ -27,12 +27,16 @@ const navItems = [
   { path: '/chat', label: '聊天' },
   { path: '/goals', label: '目标与策略' },
   { path: '/stats', label: '统计' },
-  { path: '/scenes', label: '场景与自动化' },
+  { path: '/scenes', label: '场景与自动化', adminOnly: true },
   { path: '/timers', label: '定时任务' },
   { path: '/proposals', label: '提案审批' },
   { path: '/memories', label: '记忆' },
-  { path: '/config', label: '配置' },
+  { path: '/audit', label: '审计', adminOnly: true },
+  { path: '/config', label: '配置', adminOnly: true },
 ]
+const visibleNavItems = computed(() =>
+  navItems.filter((item) => !item.adminOnly || auth.isAdmin),
+)
 
 // 非管理员三入口：别动 / 撤销刚才的 / 为什么这么做
 const { message, dialog } = createDiscreteApi(['message', 'dialog'])
@@ -71,7 +75,7 @@ async function onPauseSelect(key) {
     control.value = data.control
     message.success(key === 'today' ? '今天不再主动打扰（安全提醒不受影响）' : '已暂停 2 小时（安全提醒不受影响）')
   } catch (e) {
-    message.error(e?.response?.data?.detail || e?.message || '操作失败')
+    message.error(errorMessage(e))
   }
 }
 
@@ -90,12 +94,12 @@ async function undoLatest() {
           await api.post(`/proposal/${latest.id}/undo`)
           message.success('已撤销')
         } catch (e) {
-          message.error(e?.response?.data?.detail || e?.message || '撤销失败')
+          message.error(errorMessage(e))
         }
       },
     })
   } catch (e) {
-    message.error(e?.response?.data?.detail || e?.message || '操作失败')
+    message.error(errorMessage(e))
   }
 }
 
@@ -108,7 +112,7 @@ async function explainLatest() {
     explainData.value = { ...ex, context: latest.context, suggestion: latest.suggestion }
     showExplain.value = true
   } catch (e) {
-    message.error(e?.response?.data?.detail || e?.message || '操作失败')
+    message.error(errorMessage(e))
   }
 }
 const showShell = computed(() => auth.isAuthenticated && route.path !== '/login')
@@ -139,7 +143,7 @@ function logout() {
             </div>
             <nav class="nav">
               <router-link
-                v-for="item in navItems"
+                v-for="item in visibleNavItems"
                 :key="item.path"
                 :to="item.path"
                 class="nav-link"
