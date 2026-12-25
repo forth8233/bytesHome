@@ -37,6 +37,13 @@ body {
   display: flex;
   gap: 6px;
   flex: 1;
+  /* 导航项变多后空间不够时横向滚动，而不是把文字挤成逐字竖排 */
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.nav::-webkit-scrollbar {
+  display: none;
 }
 
 .nav-link {
@@ -46,6 +53,8 @@ body {
   text-decoration: none;
   opacity: 0.72;
   font-size: 14px;
+  white-space: nowrap;
+  flex: 0 0 auto;
 }
 
 .nav-link:hover {
