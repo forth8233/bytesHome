@@ -1,7 +1,7 @@
 """V1.7-e 主动调节场景（服务层）：场景注册表 + 计划生成，不接真实设备执行。
 
 计划生成结合空间画像（get_space_profile）：readiness=observe 只进计划标注不执行，
-propose 进 L2（L2a/L2b 按场景默认），auto 才允许 L1；全部过 decide_grade 硬规则。
+propose 进 L2b（需确认），学习结果不进 L1；全部过 decide_grade 硬规则。
 返回计划列表，执行由提案/ActionGuard 链路负责。
 """
 
@@ -17,33 +17,33 @@ from app.memory.service import get_space_profile
 
 # 每条场景：触发条件描述、默认分级（证据不足时的保守档）、涉及维度、动作代价、动作类型
 SCENES: dict[str, dict[str, Any]] = {
-    "arrive_home": {"name": "到家迎宾", "trigger": "成员到家且空间有人", "default_grade": "L2a",
+    "arrive_home": {"name": "到家迎宾", "trigger": "成员到家且空间有人", "default_grade": "L2b",
                     "dimensions": ["light", "climate_temp", "curtain"], "cost": "low", "kind": "adjust"},
     "leave_home": {"name": "离家收尾", "trigger": "全员离家", "default_grade": "L2b",
                    "dimensions": ["light", "climate_temp", "curtain"], "cost": "high", "kind": "shutdown"},
-    "bedtime": {"name": "睡前模式", "trigger": "作息睡前时间到", "default_grade": "L2a",
+    "bedtime": {"name": "睡前模式", "trigger": "作息睡前时间到", "default_grade": "L2b",
                 "dimensions": ["light", "climate_temp", "curtain", "media"], "cost": "low", "kind": "adjust"},
-    "wake_up": {"name": "起床模式", "trigger": "作息起床前 15 分钟", "default_grade": "L2a",
+    "wake_up": {"name": "起床模式", "trigger": "作息起床前 15 分钟", "default_grade": "L2b",
                 "dimensions": ["curtain", "light", "climate_temp"], "cost": "low", "kind": "adjust"},
     "temp_drift": {"name": "温度漂移", "trigger": "室温偏离偏好 ±1.5 度持续 15 分钟", "default_grade": "L1",
                    "dimensions": ["climate_temp"], "cost": "low", "kind": "adjust"},
-    "air_quality": {"name": "空气质量", "trigger": "PM2.5/CO2 超阈值且有人在场", "default_grade": "L2a",
+    "air_quality": {"name": "空气质量", "trigger": "PM2.5/CO2 超阈值且有人在场", "default_grade": "L2b",
                     "dimensions": ["fresh_air"], "cost": "low", "kind": "adjust"},
-    "humidity": {"name": "湿度维持", "trigger": "湿度出舒适区持续 30 分钟", "default_grade": "L2a",
+    "humidity": {"name": "湿度维持", "trigger": "湿度出舒适区持续 30 分钟", "default_grade": "L2b",
                  "dimensions": ["humidity"], "cost": "low", "kind": "adjust"},
-    "lighting": {"name": "光照补足", "trigger": "学习/阅读时段照度不足或黄昏", "default_grade": "L2a",
+    "lighting": {"name": "光照补足", "trigger": "学习/阅读时段照度不足或黄昏", "default_grade": "L2b",
                  "dimensions": ["light"], "cost": "low", "kind": "adjust"},
-    "sunlight": {"name": "日照管理", "trigger": "夏季午后西晒或冬季取暖时段", "default_grade": "L2a",
+    "sunlight": {"name": "日照管理", "trigger": "夏季午后西晒或冬季取暖时段", "default_grade": "L2b",
                  "dimensions": ["curtain"], "cost": "low", "kind": "adjust"},
-    "movie": {"name": "观影模式", "trigger": "电视/投影开启", "default_grade": "L2a",
+    "movie": {"name": "观影模式", "trigger": "电视/投影开启", "default_grade": "L2b",
               "dimensions": ["light", "curtain", "climate_mode"], "cost": "low", "kind": "adjust"},
-    "cooking": {"name": "做饭模式", "trigger": "厨房活动 + 油烟信号", "default_grade": "L2a",
+    "cooking": {"name": "做饭模式", "trigger": "厨房活动 + 油烟信号", "default_grade": "L2b",
                 "dimensions": ["fresh_air"], "cost": "low", "kind": "adjust"},
     "shower": {"name": "洗澡模式", "trigger": "卫生间湿度骤升", "default_grade": "L1",
                "dimensions": ["fresh_air", "humidity"], "cost": "low", "kind": "adjust"},
     "night_path": {"name": "夜间起夜", "trigger": "夜间走廊/卫生间人体感应", "default_grade": "L1",
                    "dimensions": ["light"], "cost": "low", "kind": "adjust"},
-    "vacancy_saving": {"name": "无人节能", "trigger": "空间无人超 30 分钟", "default_grade": "L2a",
+    "vacancy_saving": {"name": "无人节能", "trigger": "空间无人超 30 分钟", "default_grade": "L2b",
                        "dimensions": ["light", "climate_temp"], "cost": "low", "kind": "adjust"},
 }
 
@@ -93,7 +93,7 @@ async def build_adjustment_plan(
         grade = decision["grade"]
         # 场景默认档封顶：证据再足也不超过场景设计上限（L2b 场景不自动升 L1）。
         # 学习不能突破场景上限，因此不再对 readiness=auto 豁免。
-        rank = {"L1": 0, "L2a": 1, "L2b": 2, "L3": 3}
+        rank = {"L1": 0, "L2b": 1, "L3": 2}
         if grade in rank and rank[grade] < rank[scene["default_grade"]]:
             grade = scene["default_grade"]
         actions.append({
@@ -102,8 +102,8 @@ async def build_adjustment_plan(
             "readiness": readiness,
             "evidence_count": entry["evidence_count"],
             "grade": grade,
-            "timeout_default": "execute" if grade in ("L1", "L2a", "explicit") else "skip",
-            "executable": grade in ("L1", "L2a", "L2b", "explicit"),
+            "timeout_default": "execute" if grade in ("L1", "explicit") else "skip",
+            "executable": grade in ("L1", "L2b", "explicit"),
             "reasons": decision["reasons"],
         })
     return {

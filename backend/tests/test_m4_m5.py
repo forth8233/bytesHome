@@ -127,8 +127,8 @@ def test_air_quality_requires_signal_and_emergency_blocks():
            "fresh_air_entity_id": "fan.fresh"}
     states = {"sensor.co2": _st("1400"), "fan.fresh": _st("off")}
     card = build_comfort_card("air_quality", NOW, _ctx("air_quality", cfg, states))
-    assert card["triggered"] and card["grade"] == "L2a"
-    assert card["mode"] == "ask" and not card["auto_execute"]  # M0 关先问
+    assert card["triggered"] and card["grade"] == "L2b"
+    assert card["mode"] == "ask" and not card["auto_execute"]  # 需确认
     # 必需信号缺失不触发
     missing = build_comfort_card(
         "air_quality", NOW,
@@ -279,7 +279,7 @@ async def test_vacancy_saving_split_and_confirm(factory):
     shutdown = next(i for i in card["items"] if i["kind"] == "shutdown")
     assert shutdown["grade"] == "L2b" and not shutdown["default_checked"]
     adjust = next(i for i in card["items"] if i["kind"] == "climate_adjust")
-    assert adjust["grade"] == "L2a"  # 调节可自动语义，M0 关先问
+    assert adjust["grade"] == "L2b"  # 调节需确认
     assert card["timeout_default"] == "skip"
     # 存在信号缺失无法判断
     unknown = build_comfort_card("vacancy_saving", NOW, _ctx(
@@ -339,7 +339,7 @@ def test_comfort_shadow_default_and_takeover():
     assert all(s["shadow_mode"] for s in
                DEFAULT_GLOBAL["comfort"]["scenes"].values())
     assert DEFAULT_GLOBAL["m0"]["l1_enabled"] is False
-    assert DEFAULT_GLOBAL["m0"]["timeout_execute_enabled"] is False
+    assert "timeout_execute_enabled" not in DEFAULT_GLOBAL["m0"]
     # 接管后通用场景不重复触发
     triggered = detect_triggered_scenes(NOW, {
         "comfort_takeover": {"air_quality"},
@@ -396,8 +396,8 @@ def test_suppression_arbitration_rules():
          "last_rejected_at": NOW - timedelta(days=1)},
     ], now=NOW, guest_mode=True)
     assert result["suppressed"][0]["id"] == "cooling"
-    # L1 -连拒降-> L2a -客人降-> L2b
-    assert result["allowed"][0]["adjusted_grade"] == "L2b"
+    # L1 -连拒降-> L2b -客人降-> L3（每降一级一档，合并后共两级）
+    assert result["allowed"][0]["adjusted_grade"] == "L3"
 
     # 手动 30 分钟 + 无人在场舒适类
     result = arbitrate_candidates([
@@ -634,21 +634,19 @@ async def test_fault_injection_executing_recovery_no_resend(factory):
     assert json.loads(rows[ids[0]].execution_result)["resent"] is False
 
 
-async def test_fault_injection_notifications_all_failed_stops_default(factory):
+async def test_fault_injection_expired_proposal_only_times_out(factory):
+    """通知全失败时过期提案也只转 timeout；超时默认执行已删除（L2a 并入 L2b）。"""
     async with factory() as s:
         proposal = Proposal(
             dedupe_key="c", entity_id="fan.fresh", source="air_quality",
-            grade="L2a", timeout_default="execute", status="pending",
+            grade="L2b", timeout_default="skip", status="pending",
             notify_delivered=False, actions_json="[]",
             created_at=NOW - timedelta(minutes=20),
             expire_at=NOW - timedelta(minutes=1))
         s.add(proposal)
         await s.commit()
         pid = proposal.id
-        # 即使超时执行打开，通知全失败也停默认执行
-        result = await process_expired_proposals(
-            s, now=NOW, timeout_execute_enabled=True,
-            notifications_all_failed=True)
+        result = await process_expired_proposals(s, now=NOW)
         row = await s.get(Proposal, pid)
-    assert result["cancelled"] == 1 and result["auto_approved"] == 0
-    assert row.status == "cancelled"
+    assert result["timed_out"] == 1 and result["auto_approved"] == 0
+    assert row.status == "timeout"

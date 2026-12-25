@@ -93,11 +93,7 @@ async def health_components(_: AdminUser, request: Request,
         "space_memory": {"recorded": getattr(space_sink, "recorded", None),
                          "failed": getattr(space_sink, "failed", None)}
         if space_sink is not None else {},
-        "m0": {"l1_enabled": bool((settings.get("m0") or {}).get("l1_enabled")),
-               "timeout_execute_enabled": bool(
-                   (settings.get("m0") or {}).get("timeout_execute_enabled")),
-               "timeout_execute_scenes":
-                   (settings.get("m0") or {}).get("timeout_execute_scenes")},
+        "m0": {"l1_enabled": bool((settings.get("m0") or {}).get("l1_enabled"))},
         "control": public_control_state(settings),
         # D4：单户约束明示
         "household": {"mode": "single", "multi_tenant": False},

@@ -270,7 +270,8 @@ def test_f9_defaults_shadow_and_m0_off() -> None:
     assert DEFAULT_GLOBAL["leave_home"]["cool_fallback_temperature"] == 28.0
     assert DEFAULT_GLOBAL["leave_home"]["heat_fallback_temperature"] == 17.0
     assert DEFAULT_GLOBAL["m0"]["l1_enabled"] is False
-    assert DEFAULT_GLOBAL["m0"]["timeout_execute_enabled"] is False
+    # 超时执行已删除（L2a 并入 L2b），默认配置不再包含该开关
+    assert "timeout_execute_enabled" not in DEFAULT_GLOBAL["m0"]
     # 两阶段接管时通用离家场景不重复触发
     now = datetime(2026, 12, 24, 10, 0)
     assert ("leave_home", 1) in detect_triggered_scenes(

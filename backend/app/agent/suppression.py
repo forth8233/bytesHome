@@ -38,7 +38,7 @@ SCENE_CATEGORY = {
     "bedtime": "routine", "wake_up": "routine",
     "child_not_home": "safety", "elder_inactive": "safety",
 }
-_GRADE_RANK = {"L1": 0, "L2a": 1, "L2b": 2, "L3": 3}
+_GRADE_RANK = {"L1": 0, "L2b": 1, "L3": 2}
 _RANK_GRADE = {v: k for k, v in _GRADE_RANK.items()}
 
 DEFAULT_SUPPRESSION: dict[str, Any] = {

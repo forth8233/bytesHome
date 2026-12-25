@@ -10,6 +10,7 @@ import structlog
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from app.agent.grading import normalize_grade
 from app.db.models import AuditLog, Member, ProcessedEventLog, Proposal, UserFeedback
 from app.services.audit import add_audit
 
@@ -224,8 +225,6 @@ def _loads(value: str | None, *, raw: bool = False) -> Any:
         return value if raw else []
 
 
-# D2（V2.0 15）：超时默认执行仅限首发场景中的可逆动作
-DEFAULT_TIMEOUT_EXECUTE_SCENES = ("homecoming", "wake_up")
 _SECURITY_DOMAINS = {"lock", "alarm_control_panel", "camera", "valve"}
 _REVERSIBLE_SERVICES = {"turn_on", "open_cover", "close_cover",
                         "media_play", "media_pause"}
@@ -234,7 +233,7 @@ _REVERSIBLE_SERVICES = {"turn_on", "open_cover", "close_cover",
 def is_reversible_action(action: dict[str, Any]) -> bool:
     """动作是否可安全反向（D2 可逆校验）。
 
-    关机类（turn_off，7.2 不进 L2a）、安防域、scene/script（展开未知）
+    关机类（turn_off，7.2 不进 L1）、安防域、scene/script（展开未知）
     一律不可逆；自带 reverse 的调节类可逆；开关/开合类互逆可逆；
     set_* 无 reverse 时原值未知，不可逆。判不准按不可逆。
     """
@@ -254,40 +253,14 @@ def is_reversible_action(action: dict[str, Any]) -> bool:
     return service in _REVERSIBLE_SERVICES
 
 
-def timeout_execute_block_reason(proposal: Proposal,
-                                 scenes: Any) -> str | None:
-    """D2 校验：场景不在白名单或任一动作不可逆 -> 阻断原因；通过 None。"""
-    from app.events.manual_revert import proposal_scene_key
-
-    whitelist = {str(x) for x in (scenes or [])}
-    if proposal_scene_key(proposal) not in whitelist:
-        return "d2_scene_not_whitelisted"
-    actions = [a for a in _loads(proposal.actions_json)
-               if isinstance(a, dict)]
-    if not actions or not all(is_reversible_action(a) for a in actions):
-        return "d2_action_not_reversible"
-    return None
-
-
 async def process_expired_proposals(
     session: AsyncSession,
     now: datetime | None = None,
-    *,
-    timeout_execute_enabled: bool = False,
-    execute_window_seconds: int = 120,
-    paused: bool = False,
-    notifications_all_failed: bool = False,
-    timeout_execute_scenes: Any = None,
 ) -> dict[str, Any]:
-    """推进过期 pending 提案，不直接执行设备动作。
+    """推进过期 pending 提案：一律转 timeout，不执行设备动作（V2.3 §10.1「超时不执行」）。
 
-    M0/F2/F3：超时执行默认关闭（timeout_execute_enabled）；打开后仅
-    L2a+execute 且校验全过（通知已送达、仍在执行时效内、期间无人
-    手动操作目标设备、未暂停）才转 approved 待执行，decision_source=timeout，
-    不算采纳。校验不过转 cancelled 并记原因；其余转 timeout。
-    D2：另须场景在 timeout_execute_scenes 白名单（默认首发场景
-    homecoming/wake_up，配置 global.m0.timeout_execute_scenes 可改，
-    清空即全部不超时执行）且全部动作可逆。
+    L2a 已并入 L2b，超时默认执行分支随之删除；历史遗留的 L2a 待确认提案同样只转 timeout。
+    返回的 auto_approved / cancelled 与对应 id 列表保留为空，兼容既有调用方。
     """
     current = now or _utcnow()
     if current.tzinfo is not None:
@@ -301,108 +274,42 @@ async def process_expired_proposals(
             )
         ).scalars().all()
     )
-    auto_approved_ids: list[int] = []
     timed_out_ids: list[int] = []
-    cancelled_ids: list[int] = []
     for row in rows:
-        proposal_id, grade = row.id, row.grade
-        timeout_default, member_id = row.timeout_default, row.member_id
-        wants_auto = grade == "L2a" and timeout_default == "execute"
-        cancel_reason = None
-        if wants_auto and notifications_all_failed:
-            # 12.2 降级：通知渠道全部失败，停止所有默认执行类动作
-            cancel_reason = "notifications_all_failed"
-        if wants_auto and cancel_reason is None \
-                and not timeout_execute_enabled:
-            cancel_reason = "m0_timeout_execute_disabled"
-        if wants_auto and cancel_reason is None and paused:
-            cancel_reason = "paused_or_visitor"
-        if wants_auto and cancel_reason is None and not row.notify_delivered:
-            cancel_reason = "notify_not_delivered"
-        if wants_auto and cancel_reason is None and \
-                (current - row.expire_at).total_seconds() \
-                > execute_window_seconds:
-            cancel_reason = "execute_window_expired"
-        if wants_auto and cancel_reason is None:
-            entities = {
-                str(a.get("entity_id")) for a in _loads(row.actions_json)
-                if isinstance(a, dict) and a.get("entity_id")
-            }
-            if row.entity_id:
-                entities.add(row.entity_id)
-            if entities:
-                manual = await session.scalar(
-                    select(ProcessedEventLog.id).where(
-                        ProcessedEventLog.entity_id.in_(entities),
-                        ProcessedEventLog.origin.in_(
-                            ("human_ui", "human_physical")),
-                        ProcessedEventLog.occurred_at >= row.created_at,
-                    ).limit(1)
-                )
-                if manual is not None:
-                    cancel_reason = "manual_operation_during_pending"
-        if wants_auto and cancel_reason is None:
-            # D2（F3 校验之后）：仅白名单首发场景 + 全部动作可逆
-            cancel_reason = timeout_execute_block_reason(
-                row, DEFAULT_TIMEOUT_EXECUTE_SCENES
-                if timeout_execute_scenes is None
-                else timeout_execute_scenes)
-        auto_execute = wants_auto and cancel_reason is None
-        new_status = "approved" if auto_execute else ("cancelled" if cancel_reason else "timeout")
-        values: dict[str, Any] = {
-            "status": new_status,
-            "operated_at": current,
-            "updated_at": current,
-        }
-        if auto_execute:
-            values["decision_source"] = "timeout"
-            values["approved_at"] = current
-            values["execution_result"] = json.dumps(
-                {
-                    "auto_approved": True,
-                    "reason": "timeout_default_execute",
-                    "grade": grade,
-                    "pending_execution": True,
-                },
-                ensure_ascii=False,
-            )
         result = await session.execute(
             update(Proposal)
-            .where(Proposal.id == proposal_id, Proposal.status == "pending")
-            .values(**values)
+            .where(Proposal.id == row.id, Proposal.status == "pending")
+            .values(status="timeout", operated_at=current, updated_at=current)
         )
         if not result.rowcount:
             continue
         add_audit(
             session,
-            member_id=member_id,
-            action=(
-                "proposal.timeout_auto_approved" if auto_execute
-                else "proposal.cancelled" if cancel_reason else "proposal.timeout"
-            ),
-            target=f"proposal:{proposal_id}",
+            member_id=row.member_id,
+            action="proposal.timeout",
+            target=f"proposal:{row.id}",
             detail={
-                "grade": grade,
-                "timeout_default": timeout_default,
+                "grade": normalize_grade(row.grade),
+                "timeout_default": "skip",
                 "from_status": "pending",
-                "to_status": new_status,
-                "pending_execution": auto_execute,
-                "cancel_reason": cancel_reason,
-                "decision_source": "timeout" if auto_execute else "",
+                "to_status": "timeout",
+                "pending_execution": False,
+                "cancel_reason": None,
+                "decision_source": "",
             },
         )
         await session.commit()
-        (auto_approved_ids if auto_execute
-         else cancelled_ids if cancel_reason else timed_out_ids).append(proposal_id)
+        timed_out_ids.append(row.id)
     return {
         "scanned": len(rows),
-        "auto_approved": len(auto_approved_ids),
+        "auto_approved": 0,
         "timed_out": len(timed_out_ids),
-        "cancelled": len(cancelled_ids),
-        "auto_approved_ids": auto_approved_ids,
+        "cancelled": 0,
+        "auto_approved_ids": [],
         "timed_out_ids": timed_out_ids,
-        "cancelled_ids": cancelled_ids,
+        "cancelled_ids": [],
     }
+
 
 def _action_reached_target(action: dict[str, Any], raw: Any) -> bool:
     """回读判定动作是否已达目标状态（重启恢复用，不重发）。"""
@@ -933,7 +840,7 @@ class ProposalService:
         return True, results
 
     async def process_auto_approved(self) -> dict[str, Any]:
-        """消费待自动执行提案（L2a 超时默认执行 / L1 直达 approved）。
+        """消费待自动执行提案（L1 直达 approved）。
 
         逐条过 ActionGuard，校验通过才执行转 executed，失败转 failed 并审计。
         无 guard/adapter 时不消费、保持待执行，不假装成功。
@@ -1084,20 +991,7 @@ class ProposalService:
         settings = self._config.global_settings()
         m0 = settings.get("m0") or {}
         async with self._session_factory() as session:
-            result = await process_expired_proposals(
-                session,
-                timeout_execute_enabled=bool(m0.get("timeout_execute_enabled", False)),
-                execute_window_seconds=int(m0.get("timeout_execute_window_seconds", 120)),
-                paused=bool(m0.get("paused", False))
-                or _control_paused(settings),
-                timeout_execute_scenes=m0.get(
-                    "timeout_execute_scenes",
-                    list(DEFAULT_TIMEOUT_EXECUTE_SCENES)),
-                # 通知全失败停默认执行（12.2）；由通知层/运维置位
-                notifications_all_failed=bool(
-                    settings.get("notifications_all_failed")
-                    or m0.get("notifications_all_failed")),
-            )
+            result = await process_expired_proposals(session)
         for proposal_id in result["auto_approved_ids"]:
             await self._publish(
                 "proposal.updated",

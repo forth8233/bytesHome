@@ -52,8 +52,8 @@ async def _space(factory):
 
 
 def _proposal(member_id, **kw):
-    base = dict(dedupe_key=kw.pop("dedupe_key", "k"), grade="L2a",
-                timeout_default="execute", status="pending", member_id=member_id,
+    base = dict(dedupe_key=kw.pop("dedupe_key", "k"), grade="L2b",
+                timeout_default="skip", status="pending", member_id=member_id,
                 entity_id="light.living_room",
                 actions_json=json.dumps([{"domain": "light", "service": "turn_on",
                                           "entity_id": "light.living_room", "data": {}}]),
@@ -88,7 +88,7 @@ async def test_t3_same_day_evidence_at_most_one(factory):
         for i in range(10):
             await ingest_state_change(
                 s, "light.living_room", "on" if i % 2 else "off", {},
-                datetime(2026, 12, 24, 19, i), origin="human_physical",
+                datetime(2026, 12, 24, 19, i), origin="human_ui",
                 tz=timezone.utc)  # 固定分桶时区，不随进程 TZ 漂移
         profile = await get_space_profile(s, space.id, "evening")
     assert profile[0]["evidence_count"] == 1
@@ -109,45 +109,44 @@ async def test_t4_timeout_not_adoption(factory):
     assert suggest_grade_adjustment("L2b", ["timeout"] * 5)["changed"] is False
 
 
-# T5 发送全失败不执行转 cancelled；M0 开关默认关同样不执行
-async def test_t5_undelivered_cancelled_and_m0_default_off(factory):
+# T5 超时一律不执行：未送达与已送达的过期提案都转 timeout，不转 approved
+async def test_t5_expired_always_timeout_never_executed(factory):
     assert DEFAULT_GLOBAL["m0"]["l1_enabled"] is False
-    assert DEFAULT_GLOBAL["m0"]["timeout_execute_enabled"] is False
+    assert "timeout_execute_enabled" not in DEFAULT_GLOBAL["m0"]
     member, _ = await _space(factory)
     now = utcnow()
     async with factory() as s:
         p = _proposal(member.id, notify_delivered=False)
         s.add(p)
         await s.commit()
-        result = await process_expired_proposals(
-            s, now, timeout_execute_enabled=True)
-        assert result["cancelled_ids"] == [p.id]
+        result = await process_expired_proposals(s, now)
+        assert result["timed_out_ids"] == [p.id] and result["auto_approved"] == 0
         await s.refresh(p)
-        assert p.status == "cancelled"
+        assert p.status == "timeout" and p.decision_source == ""
     async with factory() as s:
         p2 = _proposal(member.id, dedupe_key="k2", notify_delivered=True)
         s.add(p2)
         await s.commit()
-        result = await process_expired_proposals(s, now)  # 默认关
-        assert result["auto_approved"] == 0 and result["cancelled_ids"] == [p2.id]
+        result = await process_expired_proposals(s, now)
+        assert result["timed_out_ids"] == [p2.id] and result["auto_approved"] == 0
+        await s.refresh(p2)
+        assert p2.status == "timeout"
 
 
-# T6 待执行期间手动操作则不执行
-async def test_t6_manual_operation_blocks_timeout_execute(factory):
+# T6 历史遗留的 L2a 待确认提案过期后同样只转 timeout（L2a 已并入 L2b）
+async def test_t6_legacy_l2a_pending_times_out_not_executed(factory):
     member, _ = await _space(factory)
     now = utcnow()
     async with factory() as s:
         p = _proposal(member.id, notify_delivered=True)
+        p.grade = "L2a"
+        p.timeout_default = "execute"
         s.add(p)
-        s.add(ProcessedEventLog(
-            event_id="e1", entity_id="light.living_room", event_type="state_changed",
-            origin="human_physical", occurred_at=now - timedelta(minutes=5)))
         await s.commit()
-        result = await process_expired_proposals(
-            s, now, timeout_execute_enabled=True)
-        assert result["cancelled_ids"] == [p.id]
-        audits = (await s.scalars(select(AuditLog))).all()
-        assert any("manual_operation" in (a.detail_json or "") for a in audits)
+        result = await process_expired_proposals(s, now)
+        assert result["timed_out_ids"] == [p.id] and result["auto_approved"] == 0
+        await s.refresh(p)
+        assert p.status == "timeout"
 
 
 # T7 冷启动零反馈只能 L2b/L3；置信度公式
@@ -156,12 +155,12 @@ def test_t7_cold_start_and_confidence_formula():
     assert confidence_from_feedback(5, 0) == pytest.approx(6 / 7)
     assert decide_grade(0.5, "low", feedback_count=0)["grade"] == "L2b"
     assert decide_grade(0.9, "low", feedback_count=0)["grade"] == "L2b"
-    assert decide_grade(0.9, "low", feedback_count=5, readiness="propose")["grade"] == "L2a"
+    assert decide_grade(0.9, "low", feedback_count=5, readiness="propose")["grade"] == "L2b"
     assert decide_grade(0.9, "low", feedback_count=5, readiness="auto",
                         l1_enabled=False)["grade"] == "L2b"
-    # 学习结果即使 auto 也不直接进 L1（学习不扩大授权）
+    # 学习结果即使 auto 也不直接进 L1，需确认（学习不扩大授权）
     assert decide_grade(0.9, "low", feedback_count=5, readiness="auto",
-                        l1_enabled=True)["grade"] == "L2a"
+                        l1_enabled=True)["grade"] == "L2b"
     # 无 readiness（非学习来源）的高置信低代价仍可进 L1
     assert decide_grade(0.9, "low", feedback_count=5, l1_enabled=True)["grade"] == "L1"
 
@@ -261,3 +260,37 @@ async def test_m0_l1_disabled_downgrades(factory):
         thought="t", suggestion="开灯", risk_level="low", risk_source="code",
         trace_id="x", member_id=member.id, grade="L1", auto_execute=True)
     assert created["status"] == "pending" and created["grade"] == "L2b"
+
+
+# §10.4 来源归因：trusted 学习；unknown（无 user/parent 的物理推测）与 conflict（与 Agent 动作冲突）只记录
+async def test_t10_attribution_trusted_learns_unknown_and_conflict_do_not(factory):
+    from app.memory.origin import attribution_of
+
+    assert attribution_of("human_ui") == "trusted"
+    assert attribution_of("human_physical") == "unknown"
+    assert attribution_of("human_ui", conflict=True) == "conflict"
+    assert attribution_of("agent") is None
+    member, space = await _space(factory)
+    base = datetime(2026, 12, 17, 19, 0)
+    async with factory() as s:
+        # unknown：物理开关推测不学习
+        for i in range(7):
+            await ingest_state_change(
+                s, "light.living_room", "on", {}, base + timedelta(days=i),
+                origin="human_physical", tz=timezone.utc)
+        assert await get_space_profile(s, space.id) == []
+        # trusted：同样 7 天的 HA 用户操作可学习
+        for i in range(7):
+            await ingest_state_change(
+                s, "light.living_room", "on", {}, base + timedelta(days=i),
+                origin="human_ui", tz=timezone.utc)
+        assert (await get_space_profile(s, space.id))
+        # conflict：窗口内有 Agent 已执行的同实体提案，人工记录不学习
+        s.add(_proposal(member.id, status="executed", entity_id="light.living_room",
+                        executed_at=datetime(2026, 12, 25, 19, 0, 10),
+                        created_at=datetime(2026, 12, 25, 19, 0, 0)))
+        await s.commit()
+        recorded = await ingest_state_change(
+            s, "light.living_room", "off", {}, datetime(2026, 12, 25, 19, 0, 20),
+            origin="human_ui", tz=timezone.utc)
+        assert recorded == []

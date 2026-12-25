@@ -33,12 +33,15 @@ const showDetail = ref(false)
 
 const GRADE_LABELS = {
   L1: 'L1 直接执行',
-  L2a: 'L2a 默认执行',
   L2b: 'L2b 确认才执行',
   L3: 'L3 只提醒',
   explicit: '显式指令',
 }
-const GRADE_TYPES = { L1: 'success', L2a: 'info', L2b: 'warning', L3: 'default', explicit: 'info' }
+const GRADE_TYPES = { L1: 'success', L2b: 'warning', L3: 'default', explicit: 'info' }
+// 历史 L2a 已并入 L2b（超时不执行），展示时统一按 L2b 处理
+function gradeKey(item) {
+  return item.grade === 'L2a' ? 'L2b' : item.grade
+}
 const RISK_LABELS = { high: '高风险', medium: '中风险', low: '低风险' }
 const RISK_TYPES = { high: 'error', medium: 'warning', low: 'success' }
 const TIMEOUT_LABELS = { execute: '超时未回应将执行', skip: '超时未回应不执行' }
@@ -77,7 +80,7 @@ const riskOptions = [
 ]
 
 function gradeLabel(item) {
-  return GRADE_LABELS[item.grade] || item.grade || '未分级'
+  return GRADE_LABELS[gradeKey(item)] || item.grade || '未分级'
 }
 
 function actionLabel(action) {
@@ -472,7 +475,7 @@ onMounted(() => {
         <div class="card-head">
           <div class="suggestion">{{ item.suggestion || item.thought || '（无建议文案）' }}</div>
           <n-space size="small" :wrap="false">
-            <n-tag size="small" :type="GRADE_TYPES[item.grade] || 'default'">
+            <n-tag size="small" :type="GRADE_TYPES[gradeKey(item)] || 'default'">
               {{ gradeLabel(item) }}
             </n-tag>
             <n-tag v-if="item.risk_level" size="small" :type="RISK_TYPES[item.risk_level] || 'default'">

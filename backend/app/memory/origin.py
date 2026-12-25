@@ -9,7 +9,9 @@ from __future__ import annotations
 from typing import Any
 
 ORIGINS = ("agent", "ha_automation", "human_ui", "human_physical", "unknown")
-LEARN_ORIGINS = frozenset({"human_ui", "human_physical"})
+# §10.4 来源归因：人工来源先分 trusted / unknown / conflict，只有 trusted 参与学习
+HUMAN_ORIGINS = frozenset({"human_ui", "human_physical"})
+TRUSTED, UNKNOWN, CONFLICT = "trusted", "unknown", "conflict"
 # 无 context 时可判为物理操作的域（开关/面板/遥控类）
 _PHYSICAL_DOMAINS = frozenset({"light", "switch", "cover", "climate", "fan", "media_player"})
 
@@ -40,5 +42,16 @@ def classify_origin(
     return "unknown"
 
 
-def should_learn(origin: str) -> bool:
-    return origin in LEARN_ORIGINS
+def attribution_of(origin: str, *, conflict: bool = False) -> str | None:
+    """§10.4 来源归因：非人工返回 None；与 Agent 动作冲突 -> conflict；
+    human_ui（HA user 可信）-> trusted；human_physical（user/parent 皆空，不能单独证明）-> unknown。
+    unknown/conflict 只记录（事件日志保留 origin），不学习。"""
+    if origin not in HUMAN_ORIGINS:
+        return None
+    if conflict:
+        return CONFLICT
+    return TRUSTED if origin == "human_ui" else UNKNOWN
+
+
+def should_learn(origin: str, *, conflict: bool = False) -> bool:
+    return attribution_of(origin, conflict=conflict) == TRUSTED

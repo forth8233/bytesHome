@@ -21,16 +21,11 @@ DEFAULT_GLOBAL: dict[str, Any] = {
     "feedback_cooldown_seconds": 3600,
     "feedback_reject_threshold": 2,
     "notify_min_interval_seconds": 300,
-    # M0 可信底座（V2.0 14.2）：L1 与超时执行默认关闭，门禁通过后显式打开
+    # M0 可信底座（V2.0 14.2）：L1 默认关闭；超时一律不执行（V2.3 §10.1）
     "m0": {
         "l1_enabled": False,
-        "timeout_execute_enabled": False,
-        # D2：超时默认执行仅限首发场景白名单（L2a 可逆动作）；清空即全部不超时执行。
-        # 即使打开 timeout_execute_enabled，白名单外/不可逆动作仍转 cancelled。
-        "timeout_execute_scenes": ["homecoming", "wake_up"],
         "agent_ha_user_id": "",
         "agent_action_match_seconds": 30,
-        "timeout_execute_window_seconds": 120,
         "heartbeat_interval_seconds": 60,
         "heartbeat_alert_after_seconds": 180,
         "emergency": {"gas_entities": [], "smoke_entities": [], "water_entities": []},

@@ -68,10 +68,10 @@ async def test_plan_readiness_grading_linkage(session) -> None:
     )
     by_dim = {a["dimension"]: a for a in plan["actions"]}
     assert by_dim["light"]["grade"] == "L3" and by_dim["light"]["executable"] is False
-    assert by_dim["climate_temp"]["grade"] == "L2a"
+    assert by_dim["climate_temp"]["grade"] == "L2b"
     assert by_dim["climate_temp"]["target_value"] == "26"
-    # 学习结果即使 auto 也不直接进 L1，最高 L2a（学习不扩大授权）
-    assert by_dim["curtain"]["grade"] == "L2a"
+    # 学习结果即使 auto 也不直接进 L1，最高 L2b（学习不扩大授权）
+    assert by_dim["curtain"]["grade"] == "L2b"
     assert by_dim["curtain"]["executable"] is True
 
 
@@ -80,7 +80,7 @@ async def test_plan_hard_rule_caps(session) -> None:
     child = await _make_space(session, room_type="child")
     await _observe(session, child.id, "light", "on", 10)
     plan = await build_adjustment_plan(session, "lighting", child.id, {"time_bucket": "evening"})
-    assert plan["actions"][0]["grade"] == "L2a"
+    assert plan["actions"][0]["grade"] == "L2b"
 
     # 离家收尾是关机类：auto 证据封顶 L2b
     living = await _make_space(session)

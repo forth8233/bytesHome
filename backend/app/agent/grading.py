@@ -1,14 +1,14 @@
-"""V1.7-d 主动分级：置信度 × 动作代价 → L1/L2a/L2b/L3，纯函数不依赖 LLM。
+"""V1.7-d 主动分级：置信度 × 动作代价 → L1/L2b/L3，纯函数不依赖 LLM。
 
 - L1 直接执行：高置信 + 低代价可逆
-- L2a 默认执行：中置信 + 低代价，卡片忽略超时默认执行，可一键撤销
+- （原 L2a 已并入 L2b：中置信低代价也需确认，超时不执行，见方案 §10.1）
 - L2b 确认才执行：高代价或难逆，忽略默认不执行（现有行为的默认值）
 - L3 只提醒：低置信，或涉及他人/安全提醒类
 
 硬规则（代码层，不靠模型自觉）：
-- 老人/儿童房（room_type=elderly/child）不进 L1，封顶 L2a
+- 老人/儿童房（room_type=elderly/child）不进 L1，封顶 L2b
 - 安防动作（action_kind=security：开锁/解除报警/关摄像头）封顶 L2b
-- 关机类（shutdown）与覆盖手动调整（overrides_manual）不进 L1/L2a，封顶 L2b
+- 关机类（shutdown）与覆盖手动调整（overrides_manual）不进 L1，封顶 L2b
 - 显式指令（explicit=True）绕过分级，返回 "explicit" 立即执行
 """
 
@@ -16,10 +16,15 @@ from __future__ import annotations
 
 from typing import Any
 
-GRADES = ("L1", "L2a", "L2b", "L3")
+GRADES = ("L1", "L2b", "L3")
 # 数值越大越保守；封顶 = 取更保守者
-_GRADE_RANK = {"L1": 0, "L2a": 1, "L2b": 2, "L3": 3}
+_GRADE_RANK = {"L1": 0, "L2b": 1, "L3": 2}
 _RANK_GRADE = {rank: grade for grade, rank in _GRADE_RANK.items()}
+
+
+def normalize_grade(grade: str) -> str:
+    """历史数据里的 L2a 并入 L2b：超时不执行后两档行为相同，不再区分。"""
+    return "L2b" if grade == "L2a" else grade
 
 PROTECTED_ROOM_TYPES = {"elderly", "child"}
 
@@ -70,29 +75,25 @@ def decide_grade(
         grade = "L1"
         reasons.append("高置信低代价直接执行")
     else:
-        grade = "L2a"
-        reasons.append("中置信低代价默认执行可撤销")
+        grade = "L2b"
+        reasons.append("中置信低代价需确认后执行")
 
-    # M0/F4 冷启动门槛（V2.0 7.1）：样本不足不进默认执行
-    if feedback_count is not None and feedback_count < 3 and grade in ("L1", "L2a"):
+    # M0/F4 冷启动门槛（V2.0 7.1）：样本不足不进 L1
+    if feedback_count is not None and feedback_count < 3 and grade == "L1":
         grade = "L2b"
         reasons.append("人的反馈不足 3 次，冷启动只确认")
     # 学习得到的习惯（带 readiness）不直接进 L1，无论证据多少：学习不扩大授权（V2.3 §10）。
-    # M0 期间 L1 关闭时，学习结果也不走 L2a 默认执行，直接 L2b。
     if grade == "L1" and readiness is not None:
-        ok_feedback = feedback_count is None or feedback_count >= 3
-        grade = "L2a" if (ok_feedback and l1_enabled) else "L2b"
-        reasons.append("学习结果不直接进 L1，最高 L2a")
-    if not signals_fresh and grade in ("L1", "L2a", "L2b"):
-        grade = _cap(grade, "L2b") if grade != "L1" else "L2a"
-        if feedback_count is not None and feedback_count < 3:
-            grade = "L2b"
+        grade = "L2b"
+        reasons.append("学习结果不直接进 L1，需确认")
+    if not signals_fresh and grade == "L1":
+        grade = "L2b"
         reasons.append("情境信号缺失或不新鲜，降一级")
     if grade == "L1" and not l1_enabled:
         grade = "L2b"
         reasons.append("M0 期间 L1 关闭")
     if room_type in PROTECTED_ROOM_TYPES:
-        capped = _cap(grade, "L2a")
+        capped = _cap(grade, "L2b")
         if capped != grade:
             reasons.append("老人/儿童房不进 L1")
         grade = capped
@@ -104,17 +105,17 @@ def decide_grade(
     if action_kind == "shutdown":
         capped = _cap(grade, "L2b")
         if capped != grade:
-            reasons.append("关机类不进 L1/L2a")
+            reasons.append("关机类不进 L1")
         grade = capped
     if overrides_manual:
         capped = _cap(grade, "L2b")
         if capped != grade:
-            reasons.append("覆盖手动调整不进 L1/L2a")
+            reasons.append("覆盖手动调整不进 L1")
         grade = capped
 
     return {
         "grade": grade,
-        "timeout_default": "execute" if grade in ("L1", "L2a") else "skip",
+        "timeout_default": "execute" if grade == "L1" else "skip",
         "reasons": reasons,
     }
 
@@ -129,6 +130,7 @@ def suggest_grade_adjustment(
     M0/F2：timeout（沉默）不计采纳、不喂升档，直接剔除。
     只返回建议，不修改任何存量提案；L3 不再降，L1 不再升。
     """
+    current_grade = normalize_grade(current_grade)
     if current_grade not in _GRADE_RANK:
         raise ValueError(f"未知 grade: {current_grade}")
     recent_decisions = [d for d in recent_decisions if d != "timeout"]
@@ -147,7 +149,7 @@ def suggest_grade_adjustment(
     if streak_kind == "approved" and streak >= 5 and _GRADE_RANK[current_grade] > 0:
         suggested = _RANK_GRADE[_GRADE_RANK[current_grade] - 1]
         reason = f"连续采纳 {streak} 次，建议升档"
-    elif streak_kind == "negative" and streak >= 3 and _GRADE_RANK[current_grade] < 3:
+    elif streak_kind == "negative" and streak >= 3 and _GRADE_RANK[current_grade] < _GRADE_RANK["L3"]:
         suggested = _RANK_GRADE[_GRADE_RANK[current_grade] + 1]
         reason = f"连续拒绝/撤销 {streak} 次，建议降档"
     return {

@@ -1,7 +1,7 @@
 """M2 回家迎接场景卡（V2.0 6.5 场景卡 ③）。
 
 触发：离家 >30 分钟后归来，且门锁/玄关有事件（必需信号，缺一不触发）。
-动作：天暗开玄关灯、空调恢复常用值、新风按空气质量，均为 L2a 语义；
+动作：天暗开玄关灯、空调恢复常用值、新风按空气质量，均为需确认（L2b）语义；
 M0 超时执行关闭时先问（提案 pending，过期取消不执行）。
 不做：不自动开锁（安防动作永不进卡）、不播报成员姓名与行踪。
 异常：家里已有人时只处理玄关灯。影子模式默认开，只记录不打扰。
@@ -20,7 +20,7 @@ from app.agent.grading import THRESHOLD_VERSION
 from app.agent.scene_card import (
     audit_shadow_plan,
     confirm_scene_card,
-    l2a_semantics,
+    confirm_semantics,
     make_item,
     shadow_already_recorded,
     snapshot_of,
@@ -183,7 +183,7 @@ def build_homecoming_card(
     if not items:
         reasons.append("没有可迎接项，不打扰")
     triggered = not reasons
-    semantics = l2a_semantics(context.get("m0"))
+    semantics = confirm_semantics()
     phrase = ""
     if triggered:
         # 不播报姓名/行踪；只说要做什么
@@ -193,7 +193,6 @@ def build_homecoming_card(
         "items": items if triggered else [], "reminders": [],
         "unknowns": unknowns, "grade": semantics["grade"],
         "timeout_default": semantics["timeout_default"],
-        "timeout_execute_enabled": semantics["timeout_execute_enabled"],
         "phrase": phrase, "already_home": already_home,
         "buttons": ["打开", "改一下", "不用"],
     }
@@ -232,7 +231,7 @@ class HomecomingService:
                     "reasons": ["回家迎接未启用"], "items": []}
         card = build_homecoming_card(now, context)
         shadow = bool(cfg.get("shadow_mode", True))
-        mode = "shadow" if shadow else card_mode(card)
+        mode = "shadow" if shadow else "ask"
         if not card["triggered"]:
             return {**card, "mode": mode, "executed": False, "proposal_id": None}
 
@@ -274,7 +273,7 @@ class HomecomingService:
             trace_id=f"homecoming:{episode}",
             member_id=context.get("member_id"), source=SCENE_KEY,
             grade=card["grade"], timeout_default=card["timeout_default"],
-            auto_execute=False,  # L2a 语义；M0 超时关时先问，绝不直达执行
+            auto_execute=False,  # 需确认，超时不执行，绝不直达执行
             context={"trigger": {"scene": SCENE_KEY,
                                  "away_minutes": context.get("away_minutes"),
                                  "already_home": card["already_home"]},
@@ -288,9 +287,7 @@ class HomecomingService:
                       action="homecoming.triggered", target=target,
                       detail={"proposal_id": created["id"] if created else None,
                               "items": [i["item_id"] for i in card["items"]],
-                              "grade": card["grade"],
-                              "timeout_execute_enabled":
-                                  card["timeout_execute_enabled"]})
+                              "grade": card["grade"]})
             await session.commit()
         return {**card, "mode": mode, "executed": False,
                 "proposal_id": created["id"] if created else None,
@@ -309,6 +306,3 @@ class HomecomingService:
             scene_key=SCENE_KEY, adapter=self._adapter, guard=self._guard,
             proposal_service=self._proposals, **kwargs)
 
-
-def card_mode(card: dict[str, Any]) -> str:
-    return "l2a" if card.get("timeout_execute_enabled") else "ask"

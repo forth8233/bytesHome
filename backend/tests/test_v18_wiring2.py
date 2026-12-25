@@ -172,7 +172,7 @@ async def test_trigger_routing_and_cooldown(factory):
     async with factory() as s:
         proposals = (await s.scalars(select(Proposal))).all()
     assert len(proposals) == 1 and proposals[0].status == "pending"
-    assert proposals[0].grade == "L2a"
+    assert proposals[0].grade == "L2b"
     # 冷却期内不重复触发
     async with factory() as s:
         again = await evaluate_adjustment_triggers(

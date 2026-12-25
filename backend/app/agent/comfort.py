@@ -1,6 +1,6 @@
 """M4 舒适类场景卡（V2.0 6.8 第 4 波 + 6.10 全局抑制仲裁）。
 
-逐个场景卡化，复用 scene_card 共享层：影子默认开、先问后做（L2a 语义
+逐个场景卡化，复用 scene_card 共享层：影子默认开、先问后做（需确认语义
 在 M0 超时执行关闭时只先问，绝不直达执行）、逐项反馈/回读/撤销。
 必需信号缺失不触发、不猜；燃气/烟感告警期间应急禁动（emergency）；
 不控制热水器/灶具；手动调整后让位；整卡档位取最严格动作。
@@ -17,10 +17,11 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.emergency import active_emergencies, emergency_block_reason
 from app.agent.grading import THRESHOLD_VERSION
+from app.agent.grading import normalize_grade
 from app.agent.scene_card import (
     audit_shadow_plan,
     confirm_scene_card,
-    l2a_semantics,
+    confirm_semantics,
     make_item,
     snapshot_of,
     state_of,
@@ -181,13 +182,8 @@ def _turn_on_item(entity_id, kind, raw, fallback, note=""):
 
 
 def _card(scene_key, now, context, *, items, reasons, unknowns,
-          grade="L2a", phrase="", reminders=None, extra=None):
-    semantics = l2a_semantics(context.get("m0"))
-    if grade == "L2a":
-        timeout_default = semantics["timeout_default"]
-        timeout_enabled = semantics["timeout_execute_enabled"]
-    else:  # L2b 关机/高代价：确认才执行，超时不执行
-        timeout_default, timeout_enabled = "skip", False
+          grade="L2b", phrase="", reminders=None, extra=None):
+    timeout_default = "skip"  # 场景卡一律需确认，超时不执行
     # 应急禁动过滤：被禁动作整项剔除（如燃气禁开新风/任何电器）
     emergencies = _emergencies(context)
     kept, blocked = [], []
@@ -206,8 +202,7 @@ def _card(scene_key, now, context, *, items, reasons, unknowns,
         "items": kept if triggered else [],
         "blocked_items": blocked, "reminders": reminders or [],
         "grade": grade, "timeout_default": timeout_default,
-        "timeout_execute_enabled": timeout_enabled,
-        "mode": "ask" if grade != "L2a" or not timeout_enabled else "l2a",
+        "mode": "ask",
         "auto_execute": False,  # 先问后做；M0 关时绝不直达
         "phrase": phrase if triggered else "",
         "category": "energy" if scene_key == "vacancy_saving" else "environment",
@@ -633,8 +628,8 @@ def build_vacancy_saving_card(now, context):
                 item["action"]["item_kind"] = "light_adjust"
             else:
                 continue
-            item["grade"] = "L2a"  # 调节可自动语义，M0 关先问
-            item["action"]["grade"] = "L2a"
+            item["grade"] = "L2b"  # 调节需确认
+            item["action"]["grade"] = "L2b"
             items.append(item)
             adjust_ids.append(entity_id)
         for entry in cfg.get("shutdown_entities") or []:
@@ -660,7 +655,7 @@ def build_vacancy_saving_card(now, context):
             shutdown_ids.append(entity_id)
         if not items:
             reasons.append("没有可节能项，不打扰")
-    grade = "L2b" if shutdown_ids else "L2a"  # 整卡取最严格
+    grade = "L2b"  # 调节与关机统一需确认
     return _card("vacancy_saving", now, context, items=items, reasons=reasons,
                  unknowns=unknowns, grade=grade,
                  phrase="房间没人了，要节能调节吗？关机项需逐项确认。",
@@ -879,10 +874,9 @@ class ComfortService:
             card["arbitration"] = decision
             if decision and decision.get("adjusted_grade"):
                 card["grade"] = decision["adjusted_grade"]
-                if card["grade"] != "L2a":
-                    card["timeout_default"] = "skip"
-                    card["timeout_execute_enabled"] = False
-                    card["mode"] = "ask"
+                card["grade"] = normalize_grade(card["grade"])
+                card["timeout_default"] = "skip"
+                card["mode"] = "ask"
             card["executed"] = False
             card["proposal_id"] = None
             if not card["enabled"]:
@@ -942,7 +936,7 @@ class ComfortService:
                 member_id=member_id, source=key,
                 grade=card["grade"],
                 timeout_default=card["timeout_default"],
-                auto_execute=False,  # 先问后做；L2a 语义 M0 关时过期取消
+                auto_execute=False,  # 先问后做；超时不执行
                 expire_seconds=180 if key == "movie" else 900,
                 context={"trigger": {"scene": key,
                                      "arbitration": decision},

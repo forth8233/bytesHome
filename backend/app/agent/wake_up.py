@@ -4,8 +4,8 @@
 动作：起床前 10 分钟空调调到常用值；到点缓开卧室窗帘 / 渐亮灯。
 前一晚提议一次，确认后次日按阶段执行；未确认不自动执行。
 排除：节假日未设置起床；同卧室另有人作息不同默认只提醒（L3）；
-恶劣天气不开窗帘之外的任何通风设备。档位 L2a 语义，M0 超时执行
-关闭时先问；老人/儿童房不进 L1（本场景恒不自动）。影子默认开。
+恶劣天气不开窗帘之外的任何通风设备。档位需确认（L2b），超时不执行；
+老人/儿童房不进 L1（本场景恒不自动）。影子默认开。
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from app.agent.scene_card import (
     audit_shadow_plan,
     confirm_scene_card,
     execute_items,
-    l2a_semantics,
+    confirm_semantics,
     make_item,
     shadow_already_recorded,
     snapshot_of,
@@ -240,7 +240,7 @@ def build_wake_up_card(
     if not items and not shared_different:
         reasons.append("没有可预备项，不打扰")
 
-    semantics = l2a_semantics(context.get("m0"))
+    semantics = confirm_semantics()
     room_type = cfg.get("room_type") or context.get("room_type", "normal")
     triggered = bool(items) and not reasons
     wake_at = datetime.combine(day, wake) if wake else None
@@ -250,8 +250,7 @@ def build_wake_up_card(
         "reminders": reminders, "unknowns": unknowns,
         "grade": "L3" if shared_different else semantics["grade"],
         "timeout_default": semantics["timeout_default"],
-        "timeout_execute_enabled": semantics["timeout_execute_enabled"],
-        "room_type": room_type,  # 老人/儿童房不进 L1：本场景恒 L2a/L3
+        "room_type": room_type,  # 老人/儿童房不进 L1：本场景恒 L2b/L3
         "is_holiday": holiday,
         "wake_at": wake_at.isoformat() if wake_at else None,
         "target_date": day.isoformat(),

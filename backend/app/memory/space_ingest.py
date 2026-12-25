@@ -7,14 +7,14 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone, tzinfo
+from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any
 
 import structlog
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from app.db.models import Space, utcnow
+from app.db.models import Proposal, Space, utcnow
 from app.events.models import ProcessedEvent
 from app.memory.origin import should_learn
 from app.memory.service import record_space_observation
@@ -127,6 +127,26 @@ async def _resolve_space(
     return None
 
 
+async def _recent_agent_action(
+    session: AsyncSession, entity_id: str, at: datetime, window_seconds: int,
+) -> bool:
+    """同一实体在窗口内有 Agent 已执行的提案，视为人机冲突（§10.4 conflict）。
+
+    局限：只覆盖提案链路的执行；快路径/直接对话的 Agent 动作不在此判定内。
+    """
+    lo = at - timedelta(seconds=window_seconds)
+    hi = at + timedelta(seconds=window_seconds)
+    found = await session.scalar(
+        select(Proposal.id).where(
+            Proposal.status == "executed",
+            Proposal.entity_id == entity_id,
+            Proposal.executed_at >= lo,
+            Proposal.executed_at <= hi,
+        ).limit(1)
+    )
+    return found is not None
+
+
 async def ingest_state_change(
     session: AsyncSession,
     entity_id: str,
@@ -138,13 +158,19 @@ async def ingest_state_change(
     area_name: str | None = None,
     tz: tzinfo | None = None,
     origin: str = "human_physical",
+    agent_match_seconds: int = 30,
 ) -> list[dict[str, Any]]:
     """记录一次状态变化对应的空间观察；映射不到时返回空列表且不报错。
 
     M0/F1：只有归因为人的变化才学习；agent/ha_automation/unknown 不计证据。
     直接调用默认 human_physical（调用方确知为手动）；事件链路传真实 origin。
     """
-    if not should_learn(origin):
+    at = now or utcnow()
+    conflict = False
+    if origin == "human_ui":
+        conflict = await _recent_agent_action(session, entity_id, at, agent_match_seconds)
+    # §10.4：unknown/conflict 只记录（事件日志保留 origin），不学习
+    if not should_learn(origin, conflict=conflict):
         return []
     observations = observations_for_state(entity_id, new_state, attrs)
     if not observations:

@@ -5,8 +5,8 @@
 逐项执行 → 回读 → 逐项反馈 → 撤销快照（执行前状态，期间手动改过不覆盖）。
 
 硬规则不放松：安防动作（lock/alarm/camera 类）永不进场景卡动作清单，
-只作提醒；L2a 语义在 M0 超时执行关闭时只先问（提案 pending，
-过期由 proposals.process_expired_proposals 取消，绝不超时执行）。
+只作提醒；场景卡一律需确认（提案 pending，过期由 proposals.process_expired_proposals
+转 timeout，绝不超时执行）。
 """
 
 from __future__ import annotations
@@ -119,19 +119,12 @@ def reverse_for_turn_off(entity_id: str, snapshot: dict[str, Any]) -> dict[str, 
             "data": data}
 
 
-def l2a_semantics(m0: dict[str, Any] | None) -> dict[str, Any]:
-    """L2a 语义 + M0 门禁：超时执行关时先问（pending 等人确认）。
-
-    grade 保持 L2a、timeout_default=execute 是语义；M0
-    timeout_execute_enabled=False 时 process_expired_proposals 会把
-    过期提案取消（m0_timeout_execute_disabled），不会超时执行。
-    """
-    enabled = bool((m0 or {}).get("timeout_execute_enabled", False))
+def confirm_semantics() -> dict[str, Any]:
+    """场景卡统一语义：需确认（L2b），超时不执行，只生成待确认提案。"""
     return {
-        "grade": "L2a",
-        "timeout_default": "execute",
-        "timeout_execute_enabled": enabled,
-        "mode": "l2a" if enabled else "ask",
+        "grade": "L2b",
+        "timeout_default": "skip",
+        "mode": "ask",
         "auto_execute": False,
     }
 

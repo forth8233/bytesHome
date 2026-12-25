@@ -56,6 +56,7 @@ async def test_ingest_state_change_maps_space_dimensions_and_bucket(session_fact
             {"temperature": 26.0},
             now,
             tz=SHANGHAI,
+            origin="human_ui",  # §10.4：只有 trusted 来源参与学习
         )
         assert {(row["dimension"], row["value"]) for row in recorded} == {
             ("climate_temp", "26"),
@@ -71,6 +72,7 @@ async def test_ingest_state_change_maps_space_dimensions_and_bucket(session_fact
             now,
             area_name="客厅",
             tz=SHANGHAI,
+            origin="human_ui",
         )
         assert [(row["dimension"], row["value"]) for row in curtain] == [("curtain", "80")]
 
@@ -108,7 +110,7 @@ async def test_space_memory_sink_consumes_and_isolates_failures(
                 event_type="state_changed",
                 old_state="off",
                 new_state="on",
-                occurred_at=datetime(2026, 12, 24, 11, 0, tzinfo=timezone.utc), origin="human_physical",
+                occurred_at=datetime(2026, 12, 24, 11, 0, tzinfo=timezone.utc), origin="human_ui",
             )
         )
         await asyncio.wait_for(queue.join(), timeout=2)
@@ -137,76 +139,76 @@ async def test_space_memory_sink_consumes_and_isolates_failures(
         await sink.stop()
 
 
-async def test_process_expired_proposals_auto_approves_only_l2a_execute(
-    session_factory,
-) -> None:
+async def test_process_expired_proposals_only_times_out(session_factory) -> None:
+    """超时一律不执行（L2a 并入 L2b 后）：过期提案含历史 L2a 执行型都只转 timeout。"""
     now = utcnow()
     async with session_factory() as session:
         member = Member(username="dad", display_name="爸爸", password_hash="x")
         session.add(member)
         await session.commit()
         await session.refresh(member)
+        light = json.dumps([{"domain": "light", "service": "turn_on",
+                             "entity_id": "light.entry", "data": {}}])
         proposals = [
             Proposal(
-                dedupe_key="auto",
+                dedupe_key="legacy-l2a",
                 grade="L2a",
                 timeout_default="execute",
                 status="pending",
                 member_id=member.id,
                 notify_delivered=True,
                 expire_at=now - timedelta(minutes=1),
-                # D2：超时执行仅白名单首发场景 + 可逆动作
                 source="homecoming",
                 entity_id="light.entry",
-                actions_json='[{"domain": "light", "service": "turn_on",'
-                             ' "entity_id": "light.entry", "data": {}}]',
+                actions_json=light,
             ),
             Proposal(
-                dedupe_key="skip",
+                dedupe_key="expired-l2b",
                 grade="L2b",
                 timeout_default="skip",
                 status="pending",
                 member_id=member.id,
+                notify_delivered=True,
                 expire_at=now - timedelta(minutes=1),
+                source="homecoming",
+                entity_id="light.entry",
+                actions_json=light,
             ),
             Proposal(
-                dedupe_key="future",
-                grade="L2a",
-                timeout_default="execute",
+                dedupe_key="not-expired",
+                grade="L2b",
+                timeout_default="skip",
                 status="pending",
                 member_id=member.id,
-                expire_at=now + timedelta(minutes=10),
+                notify_delivered=True,
+                expire_at=now + timedelta(minutes=30),
+                source="homecoming",
+                entity_id="light.entry",
+                actions_json=light,
             ),
         ]
         session.add_all(proposals)
         await session.commit()
         ids = [row.id for row in proposals]
 
-        result = await process_expired_proposals(session, now, timeout_execute_enabled=True)
+        result = await process_expired_proposals(session, now)
         assert result["scanned"] == 2
-        assert result["auto_approved_ids"] == [ids[0]]
-        assert result["timed_out_ids"] == [ids[1]]
+        assert result["auto_approved"] == 0
+        assert result["timed_out_ids"] == [ids[0], ids[1]]
 
         rows = {
             row.id: row
             for row in (await session.scalars(select(Proposal))).all()
         }
-        assert rows[ids[0]].status == "approved"
-        assert rows[ids[0]].approved_at == now
-        marker = json.loads(rows[ids[0]].execution_result)
-        assert marker["auto_approved"] is True
-        assert marker["pending_execution"] is True
+        assert rows[ids[0]].status == "timeout"
         assert rows[ids[1]].status == "timeout"
         assert rows[ids[2]].status == "pending"
 
         audits = list((await session.scalars(select(AuditLog))).all())
-        assert {row.action for row in audits} == {
-            "proposal.timeout_auto_approved",
-            "proposal.timeout",
-        }
+        assert {row.action for row in audits} == {"proposal.timeout"}
 
         # 幂等：再次处理不重复推进
-        again = await process_expired_proposals(session, now, timeout_execute_enabled=True)
+        again = await process_expired_proposals(session, now)
         assert again["scanned"] == 0
 
 

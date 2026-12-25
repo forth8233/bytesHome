@@ -12,8 +12,9 @@ from app.agent.grading import decide_grade, suggest_grade_adjustment
 def test_grade_matrix() -> None:
     assert decide_grade(0.9, "low")["grade"] == "L1"
     assert decide_grade(0.9, "low")["timeout_default"] == "execute"
-    assert decide_grade(0.6, "low")["grade"] == "L2a"
-    assert decide_grade(0.6, "low")["timeout_default"] == "execute"
+    # 原 L2a 已并入 L2b：中置信低代价也需确认，超时不执行
+    assert decide_grade(0.6, "low")["grade"] == "L2b"
+    assert decide_grade(0.6, "low")["timeout_default"] == "skip"
     assert decide_grade(0.95, "high")["grade"] == "L2b"
     assert decide_grade(0.95, "high")["timeout_default"] == "skip"
     assert decide_grade(0.6, "high")["grade"] == "L2b"
@@ -23,8 +24,8 @@ def test_grade_matrix() -> None:
 
 def test_hard_rules() -> None:
     # 老人/儿童房不进 L1
-    assert decide_grade(0.99, "low", room_type="elderly")["grade"] == "L2a"
-    assert decide_grade(0.99, "low", room_type="child")["grade"] == "L2a"
+    assert decide_grade(0.99, "low", room_type="elderly")["grade"] == "L2b"
+    assert decide_grade(0.99, "low", room_type="child")["grade"] == "L2b"
     # 安防封顶 L2b
     assert decide_grade(0.99, "low", action_kind="security")["grade"] == "L2b"
     # 关机类与覆盖手动不进 L1/L2a
@@ -39,10 +40,13 @@ def test_hard_rules() -> None:
 
 def test_suggest_grade_adjustment() -> None:
     up = suggest_grade_adjustment("L2b", ["rejected"] + ["approved"] * 5)
-    assert up["suggested_grade"] == "L2a" and up["changed"] is True
-    down = suggest_grade_adjustment("L2a", ["approved", "rejected", "undone", "rejected"])
-    assert down["suggested_grade"] == "L2b" and down["changed"] is True
-    keep = suggest_grade_adjustment("L2a", ["approved"] * 4)
+    assert up["suggested_grade"] == "L1" and up["changed"] is True
+    down = suggest_grade_adjustment("L2b", ["approved", "rejected", "undone", "rejected"])
+    assert down["suggested_grade"] == "L3" and down["changed"] is True
+    # 历史 L2a 按 L2b 处理
+    legacy = suggest_grade_adjustment("L2a", ["approved", "rejected", "undone", "rejected"])
+    assert legacy["current_grade"] == "L2b" and legacy["suggested_grade"] == "L3"
+    keep = suggest_grade_adjustment("L2b", ["approved"] * 4)
     assert keep["changed"] is False
     assert suggest_grade_adjustment("L1", ["approved"] * 9)["changed"] is False
     assert suggest_grade_adjustment("L3", ["rejected"] * 5)["changed"] is False

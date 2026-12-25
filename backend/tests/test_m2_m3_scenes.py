@@ -260,8 +260,8 @@ def _homecoming_ctx(**over):
 
 def test_homecoming_card_l2a_no_lock_no_name():
     card = build_homecoming_card(DAY, _homecoming_ctx())
-    assert card["triggered"] and card["grade"] == "L2a"
-    assert card["timeout_execute_enabled"] is False  # M0 关时先问
+    assert card["triggered"] and card["grade"] == "L2b"
+    assert card["timeout_default"] == "skip"  # 需确认，超时不执行
     assert {i["entity_id"] for i in card["items"]} == {
         "light.entry", "climate.living", "fan.fresh"}
     assert all(i["action"]["domain"] != "lock" for i in card["items"])
@@ -304,14 +304,13 @@ async def test_homecoming_shadow_default_and_ask_when_m0_off(factory):
     assert result["mode"] == "ask" and result["proposal_id"]
     async with factory() as s:
         proposal = await s.get(Proposal, result["proposal_id"])
-        assert proposal.grade == "L2a" and proposal.status == "pending"
-        # M0 超时执行关：过期取消，绝不超时执行
+        assert proposal.grade == "L2b" and proposal.status == "pending"
+        # 超时不执行：过期转 timeout，绝不执行
         proposal.expire_at = DAY - timedelta(minutes=1)
         await s.commit()
-        expired = await process_expired_proposals(
-            s, DAY, timeout_execute_enabled=False)
+        expired = await process_expired_proposals(s, DAY)
         await s.refresh(proposal)
-    assert expired["cancelled"] == 1 and proposal.status == "cancelled"
+    assert expired["timed_out"] == 1 and proposal.status == "timeout"
     assert adapter.calls == []
 
 
@@ -489,7 +488,7 @@ def _wake_ctx(**over):
 def test_wake_card_phases_holiday_shared_severe_weather():
     card = build_wake_up_card(datetime(2026, 12, 24, 21, 0), _wake_ctx(),
                               target_date=datetime(2026, 12, 25).date())
-    assert card["triggered"] and card["grade"] == "L2a"
+    assert card["triggered"] and card["grade"] == "L2b"
     phases = {i["entity_id"]: i["phase"] for i in card["items"]}
     assert phases["climate.bedroom"] == "pre_wake"
     assert phases["cover.bedroom"] == "wake"
@@ -570,7 +569,7 @@ def test_l1_eligibility_thresholds_only_recommend():
     # 撤销+手动改回合计分子
     assert not l1_eligibility_from_counts(100, 3, manual_reverted=2)["eligible"]
     assert DEFAULT_GLOBAL["m0"]["l1_enabled"] is False
-    assert DEFAULT_GLOBAL["m0"]["timeout_execute_enabled"] is False
+    assert "timeout_execute_enabled" not in DEFAULT_GLOBAL["m0"]
 
 
 async def test_l1_eligibility_by_scene_from_audits(factory):

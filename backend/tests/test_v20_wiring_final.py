@@ -104,9 +104,7 @@ def _bedtime_states():
 
 def test_defaults_m0_shadow_d4_d5():
     assert DEFAULT_GLOBAL["m0"]["l1_enabled"] is False
-    assert DEFAULT_GLOBAL["m0"]["timeout_execute_enabled"] is False
-    assert DEFAULT_GLOBAL["m0"]["timeout_execute_scenes"] == [
-        "homecoming", "wake_up"]
+    assert "timeout_execute_enabled" not in DEFAULT_GLOBAL["m0"]  # 超时执行已删除
     assert DEFAULT_GLOBAL["bedtime"]["shadow_mode"] is True
     assert DEFAULT_GLOBAL["weekly_digest"]["enabled"] is False
     assert DEFAULT_GLOBAL["weekly_digest"]["shadow_mode"] is True
@@ -394,59 +392,6 @@ def test_is_reversible_action():
          "entity_id": "climate.x", "data": {"temperature": 26},
          "reverse": {"domain": "climate", "service": "set_temperature",
                      "entity_id": "climate.x", "data": {"temperature": 24}}})
-
-
-async def test_d2_timeout_execute_whitelist_and_reversible(factory):
-    member = await _member(factory)
-    now = utcnow()
-
-    def pending(key, source, action):
-        return Proposal(
-            dedupe_key=key, grade="L2a", timeout_default="execute",
-            status="pending", source=source, member_id=member.id,
-            entity_id=action["entity_id"], notify_delivered=True,
-            actions_json=json.dumps([action]),
-            expire_at=now - timedelta(minutes=1),
-            created_at=now - timedelta(minutes=16))
-
-    rows = [
-        pending("ok", "homecoming",
-                {"domain": "light", "service": "turn_on",
-                 "entity_id": "light.entry", "data": {}}),
-        pending("scene", "air_quality",
-                {"domain": "fan", "service": "turn_on",
-                 "entity_id": "fan.fresh", "data": {}}),
-        pending("shutdown", "wake_up",
-                {"domain": "light", "service": "turn_off",
-                 "entity_id": "light.bedroom", "data": {}}),
-        pending("irreversible", "wake_up",
-                {"domain": "climate", "service": "set_temperature",
-                 "entity_id": "climate.bedroom",
-                 "data": {"temperature": 26}}),
-    ]
-    async with factory() as s:
-        s.add_all(rows)
-        await s.commit()
-        ids = [r.id for r in rows]
-        result = await process_expired_proposals(
-            s, now, timeout_execute_enabled=True)
-        assert result["auto_approved_ids"] == [ids[0]]
-        assert set(result["cancelled_ids"]) == set(ids[1:])
-        audits = (await s.execute(select(AuditLog))).scalars().all()
-        reasons = " ".join(a.detail_json or "" for a in audits)
-        assert "d2_scene_not_whitelisted" in reasons
-        assert "d2_action_not_reversible" in reasons
-    # 白名单清空：首发场景也不超时执行
-    async with factory() as s:
-        p = pending("ok2", "homecoming",
-                    {"domain": "light", "service": "turn_on",
-                     "entity_id": "light.entry", "data": {}})
-        s.add(p)
-        await s.commit()
-        result = await process_expired_proposals(
-            s, now, timeout_execute_enabled=True, timeout_execute_scenes=[])
-        assert result["auto_approved"] == 0
-        assert result["cancelled_ids"] == [p.id]
 
 
 # ---------- 8. 抑制标记 ----------
