@@ -46,6 +46,8 @@ const categoryCounts = computed(() => data.value?.category_counts || {})
 const totalHabits = computed(() => data.value?.total_habits ?? (data.value?.habits || []).length)
 const habits = computed(() => data.value?.habits || [])
 const spaces = computed(() => data.value?.spaces || [])
+const spacesWithProfile = computed(() => spaces.value.filter((s) => (s.profile || []).length))
+const spacesWithoutProfile = computed(() => spaces.value.filter((s) => !(s.profile || []).length))
 const suppressions = computed(() => data.value?.suppressions || [])
 
 const filteredHabits = computed(() => {
@@ -221,44 +223,46 @@ onMounted(load)
           正在只看「{{ CATEGORY_LABELS[selectedCategory] }}」，再点一次该卡片恢复全部。
         </p>
 
-        <h3 class="section-title">空间画像</h3>
+        <h3 class="section-title">
+          空间画像
+          <span v-if="spaces.length" class="muted section-count">
+            有画像 {{ spacesWithProfile.length }} / 共 {{ spaces.length }} 个空间
+          </span>
+        </h3>
         <div v-if="!spaces.length" class="muted">暂无空间画像</div>
-        <n-card
-          v-for="space in spaces"
-          :key="space.space_id"
-          class="section-card"
-          size="small"
-          :title="space.space_name || `空间 ${space.space_id}`"
-        >
-          <template #header-extra>
-            <n-space size="small" align="center">
-              <span v-if="space.room_type" class="muted">{{ space.room_type }}</span>
-              <n-tag
-                v-for="tier in ['observe', 'propose', 'auto']"
-                :key="tier"
-                size="small"
-                :type="READINESS_TYPES[tier]"
-              >
-                {{ READINESS_LABELS[tier] }} {{ space.readiness_counts?.[tier] ?? 0 }}
-              </n-tag>
-            </n-space>
-          </template>
-
-          <div v-if="!(space.profile || []).length" class="muted">
-            这个空间还没有学到画像，仍在观察。
-          </div>
-          <div v-for="group in profileGroups(space)" :key="group.bucket" class="bucket-group">
-            <div class="bucket-label">{{ group.label }}</div>
-            <div v-for="(entry, index) in group.entries" :key="index" class="profile-row">
-              <span class="profile-dimension">{{ entry.dimension || '—' }}</span>
-              <span class="profile-value">{{ valueText(entry.value) }}</span>
-              <span class="muted">证据 {{ entry.evidence_count ?? '—' }} 次</span>
-              <n-tag size="small" :type="READINESS_TYPES[entry.readiness] || 'default'">
-                {{ READINESS_LABELS[entry.readiness] || entry.readiness || '未知' }}
-              </n-tag>
+        <template v-else>
+          <div v-if="spacesWithProfile.length" class="profile-list">
+            <div v-for="space in spacesWithProfile" :key="space.space_id" class="profile-card">
+              <div class="profile-head">
+                <span class="profile-name">{{ space.space_name || `空间 ${space.space_id}` }}</span>
+                <span v-if="space.room_type" class="muted">{{ space.room_type }}</span>
+                <span class="profile-spacer" />
+                <n-tag
+                  v-for="tier in ['observe', 'propose', 'auto']"
+                  :key="tier"
+                  size="small"
+                  :type="READINESS_TYPES[tier]"
+                >
+                  {{ READINESS_LABELS[tier] }} {{ space.readiness_counts?.[tier] ?? 0 }}
+                </n-tag>
+              </div>
+              <div v-for="group in profileGroups(space)" :key="group.bucket" class="profile-line">
+                <span class="bucket-inline">{{ group.label }}</span>
+                <span v-for="(entry, index) in group.entries" :key="index" class="profile-entry">
+                  <span class="profile-dimension">{{ entry.dimension || '—' }}</span>
+                  <span class="profile-value">{{ valueText(entry.value) }}</span>
+                  <span class="muted">证据 {{ entry.evidence_count ?? '—' }} 次</span>
+                  <n-tag size="tiny" :type="READINESS_TYPES[entry.readiness] || 'default'">
+                    {{ READINESS_LABELS[entry.readiness] || entry.readiness || '未知' }}
+                  </n-tag>
+                </span>
+              </div>
             </div>
           </div>
-        </n-card>
+          <p v-if="spacesWithoutProfile.length" class="muted profile-idle">
+            仍在观察（还没有学到画像）：{{ spacesWithoutProfile.map((s) => s.space_name || `空间 ${s.space_id}`).join('、') }}
+          </p>
+        </template>
 
         <h3 class="section-title">习惯清单</h3>
         <n-card class="section-card" size="small">
@@ -340,29 +344,62 @@ onMounted(load)
   border-bottom: 0;
 }
 
-.bucket-label {
-  font-size: 13px;
-  font-weight: 600;
-  margin-bottom: 4px;
+.section-count {
+  margin-left: 8px;
+  font-weight: normal;
 }
 
-.profile-row {
+.profile-list {
+  display: grid;
+  gap: 8px;
+}
+
+.profile-card {
+  padding: 10px 14px;
+  border: 1px solid rgba(128, 128, 128, 0.18);
+  border-radius: 10px;
+}
+
+.profile-head {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 4px 0;
+}
+
+.profile-name {
+  font-weight: 600;
+}
+
+.profile-spacer {
+  flex: 1;
+}
+
+.profile-line {
+  display: flex;
+  align-items: center;
+  gap: 4px 12px;
+  flex-wrap: wrap;
+  margin-top: 6px;
   font-size: 13px;
 }
 
-.profile-dimension {
-  min-width: 120px;
+.bucket-inline {
+  font-weight: 600;
+}
+
+.profile-entry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .profile-value {
-  flex: 1;
-  min-width: 140px;
   word-break: break-word;
+}
+
+.profile-idle {
+  margin: 8px 0 0;
 }
 
 .suppression-row {
