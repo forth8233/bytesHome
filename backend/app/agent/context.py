@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from typing import Any
 
+import structlog
 from sqlalchemy import or_, select
 
 from app.agent.prompt import build_messages
@@ -11,6 +13,8 @@ from app.db.models import MemberPreference, Proposal, UserFeedback
 from app.events.models import ProcessedEvent
 from app.ha.registry import RegistryCache
 from app.safety.guard import action_signature
+
+logger = structlog.get_logger(__name__)
 
 ATTR_WHITELIST: dict[str, tuple[str, ...]] = {
     "climate": ("current_temperature", "temperature", "hvac_mode", "fan_mode", "hvac_action"),
@@ -29,6 +33,7 @@ SECTION_BUDGET = {
     "device_context": 1200,
     "history_feedback": 500,
     "preferences": 300,
+    "rag": 800,
 }
 
 
@@ -49,6 +54,7 @@ class ContextBundle:
     entities: list[dict] = field(default_factory=list)
     feedback: list[dict] = field(default_factory=list)
     preferences: dict[str, str] = field(default_factory=dict)
+    rag: list[dict] = field(default_factory=list)
     messages: list[dict[str, str]] = field(default_factory=list)
     input_summary: str = ""
     dropped: int = 0
@@ -67,12 +73,14 @@ class ContextBuilder:
         registry: RegistryCache,
         max_feedback: int = 3,
         max_preferences: int = 5,
+        rag_service=None,
     ) -> None:
         self._session_factory = session_factory
         self._cache = cache
         self._registry = registry
         self._max_feedback = max_feedback
         self._max_preferences = max_preferences
+        self._rag_service = rag_service
 
     async def build(
         self, event: ProcessedEvent, *, member_id: int | None = None
@@ -92,11 +100,24 @@ class ContextBuilder:
         feedback, _ = self._fit_items(feedback, SECTION_BUDGET["history_feedback"])
         preferences, _ = self._fit_items(preferences, SECTION_BUDGET["preferences"])
 
+        rag: list[dict] = []
+        if self._rag_service is not None:
+            try:
+                hits = await self._rag_service.search(
+                    self._rag_query(event), member_id=member_id
+                )
+            except Exception:  # noqa: BLE001 - RAG 检索失败绝不影响主链路
+                logger.warning("rag.context_search_failed", event_type=event.event_type)
+                hits = []
+            records = [self._rag_record(hit) for hit in hits]
+            rag, _ = self._fit_items(records, SECTION_BUDGET["rag"])
+
         bundle = ContextBundle(
             event=event_record,
             entities=entities,
             feedback=feedback,
             preferences=preferences,
+            rag=rag,
             dropped=dropped,
         )
         bundle.messages = build_messages(bundle)
@@ -108,10 +129,32 @@ class ContextBuilder:
                 "entities": len(entities),
                 "feedback": len(feedback),
                 "preferences": len(preferences),
+                "rag": len(rag),
             },
             ensure_ascii=False,
         )
         return bundle
+
+    @staticmethod
+    def _rag_query(event: ProcessedEvent) -> str:
+        """拼接可检索自然串，只进 embedding 向量化，永不进 prompt 原文。
+
+        进 prompt 的是 search() 输出的结构化字段（title/tags/content），在
+        _rag_record 中单独用 _u() 包裹，注入防御不在此层承担。
+        """
+        return (
+            f"{event.entity_name or event.entity_id} {event.domain} "
+            f"{event.event_type} old={event.old_state or ''} new={event.new_state or ''}"
+        )
+
+    @staticmethod
+    def _rag_record(hit: dict) -> dict:
+        return {
+            "title": _u(hit.get("title")),
+            "tags": _u(hit.get("tags")),
+            "content": _u(hit.get("content")),
+            "score": round(float(hit.get("score") or 0.0), 3),
+        }
 
     def _event_record(self, event: ProcessedEvent) -> dict:
         return {

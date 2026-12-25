@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from typing import Callable
 
 from app.chat.schema import MemoryExtraction
 from app.db.models import Member
@@ -41,8 +42,14 @@ async def extract_and_store_memory(
     session_factory,
     member: Member,
     user_text: str,
+    *,
+    candidate_sink: Callable | None = None,
 ) -> None:
-    """对话慢路径后的后台记忆抽取：尽最大努力，失败不阻塞也不抛错。"""
+    """对话慢路径后的后台记忆抽取：尽最大努力，失败不阻塞也不抛错。
+
+    candidate_sink：可选常识积累候选回调，接收 (member_id, item)，declare 条目写记忆后调用；
+    回调自身必须有容错（失败静默），绝不向上抛影响对话。
+    """
     try:
         result = await client.structured_with_fallback(
             _build_extraction_messages(user_text),
@@ -87,5 +94,8 @@ async def extract_and_store_memory(
                     confidence=item.confidence,
                     scope=item.scope,
                 )
+                # 常识积累候选：declare 条目标注来源写入后走候选池（回调自身容错）
+                if candidate_sink is not None and item.intent == "declare":
+                    await candidate_sink(member.id, item)
             except Exception:  # noqa: BLE001 - 单条失败跳过
                 log.exception("chat.memory_extract_store_failed", key=item.key)

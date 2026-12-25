@@ -8,6 +8,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from app.agent.auto_policy import AutoPolicyService
 from app.agent.context import ContextBuilder
 from app.agent.proposals import ProposalService
 from app.agent.reasoner import Reasoner
@@ -15,6 +16,7 @@ from app.agent.wiring import run_periodic_wiring
 from app.api.routers import (
     audit,
     auth,
+    auto_policy,
     channels,
     chat,
     config_router,
@@ -25,6 +27,7 @@ from app.api.routers import (
     members,
     memories,
     proposals,
+    rag,
     scenes,
     spatial,
     sse,
@@ -44,10 +47,13 @@ from app.fastpath.engine import FastPathEngine
 from app.fastpath.scheduler import ScheduleRunner
 from app.ha.adapter import HAAdapter
 from app.llm.client import LLMClient
+from app.llm.embeddings import EmbedClient
 from app.memory.service import run_periodic_decay
 from app.memory.space_ingest import SpaceMemorySink
 from app.notify.notifier import HANotifier, MultiNotifier
 from app.notify.sse import SSEHub
+from app.rag.accumulate import RagAccumulationService
+from app.rag.service import RagService
 from app.safety.guard import ActionGuard
 from app.services.bootstrap import bootstrap
 from app.services.config_service import ConfigService
@@ -83,6 +89,7 @@ async def lifespan(app: FastAPI):
 
     sse_hub = SSEHub()
     guard = ActionGuard(config, SessionFactory)
+    auto_policy_service = AutoPolicyService(SessionFactory)
     proposal_service = ProposalService(
         session_factory=SessionFactory,
         config=config,
@@ -90,10 +97,17 @@ async def lifespan(app: FastAPI):
         guard=guard,
         sse=sse_hub,
     )
+    embed_client = EmbedClient(config)
+    rag_service = RagService(
+        session_factory=SessionFactory,
+        config=config,
+        embedder=embed_client,
+    )
     builder = ContextBuilder(
         session_factory=SessionFactory,
         cache=adapter.cache,
         registry=adapter.registry,
+        rag_service=rag_service,
     )
     fast_path = FastPathEngine(
         session_factory=SessionFactory,
@@ -113,6 +127,7 @@ async def lifespan(app: FastAPI):
         client=LLMClient(config),
         sse=sse_hub,
         fast_path=fast_path,
+        rag_service=rag_service,
         timeout_seconds=settings.chat_timeout_seconds,
         slow_path_limit_per_minute=settings.chat_slow_path_limit_per_minute,
     )
@@ -125,6 +140,16 @@ async def lifespan(app: FastAPI):
     channel_notifier = ChannelNotifier(
         session_factory=SessionFactory, manager=channel_manager, config=config
     )
+    # 常识积累：构造需在 channel_notifier 之后（notify_fn），chat_service 已构造改为后注入属性
+    accumulation = RagAccumulationService(
+        session_factory=SessionFactory,
+        config=config,
+        proposal_service=proposal_service,
+        rag_service=rag_service,
+        notify_fn=channel_notifier.notify_proposal,
+    )
+    proposal_service.accumulation = accumulation
+    chat_service._accumulation = accumulation
     reasoner = Reasoner(
         config=config,
         queue=bus.subscribe("reasoner"),
@@ -135,6 +160,8 @@ async def lifespan(app: FastAPI):
         session_factory=SessionFactory,
         sse=sse_hub,
         notifier=(multi_notifier := MultiNotifier(HANotifier(config, adapter), channel_notifier)),
+        adapter=adapter,
+        auto_policy=auto_policy_service,
     )
     await reasoner.start()
     await channel_manager.start()
@@ -165,6 +192,7 @@ async def lifespan(app: FastAPI):
         ),
         name="proactive-wiring",
     )
+    accum_task = asyncio.create_task(accumulation.run_daily(), name="rag-accumulate-daily")
 
     # M0/F5 重连对账：安全实体仍告警的补发通知（通知器此时已就绪）
     async def _reconcile(states):
@@ -196,14 +224,17 @@ async def lifespan(app: FastAPI):
     app.state.sse_hub = sse_hub
     app.state.action_guard = guard
     app.state.proposal_service = proposal_service
+    app.state.auto_policy_service = auto_policy_service
     app.state.chat_service = chat_service
     app.state.fast_path = fast_path
+    app.state.rag_service = rag_service
     app.state.reasoner = reasoner
     app.state.channel_manager = channel_manager
     app.state.schedule_runner = schedule_runner
     app.state.session_factory = SessionFactory
     app.state.multi_notifier = multi_notifier
     app.state.channel_notifier = channel_notifier
+    app.state.accumulation_service = accumulation
     logger.info("app.started", auto_create_schema=settings.auto_create_schema)
     try:
         yield
@@ -226,6 +257,11 @@ async def lifespan(app: FastAPI):
         wiring_task.cancel()
         try:
             await wiring_task
+        except asyncio.CancelledError:
+            pass
+        accum_task.cancel()
+        try:
+            await accum_task
         except asyncio.CancelledError:
             pass
         await channel_manager.stop()
@@ -306,6 +342,8 @@ def create_app() -> FastAPI:
     application.include_router(voice.router)
     application.include_router(scenes.router)
     application.include_router(proposals.router)
+    application.include_router(auto_policy.router)
+    application.include_router(rag.router)
     application.include_router(sse.router)
     application.include_router(stats.router)
     application.include_router(household.router)

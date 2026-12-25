@@ -8,6 +8,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -655,3 +656,63 @@ class ScheduledRun(Base):
     status: Mapped[str] = mapped_column(String(16))  # ok/failed/skipped
     detail_json: Mapped[str] = mapped_column(Text, default="{}")  # 逐条结果/错误/guard 拒绝原因
     fired_at: Mapped[datetime] = _ts()
+
+
+class RagKnowledge(Base):
+    """RAG 向量常识库条目：碎片化自然语言家庭规则，语义检索用。
+
+    member_id NULL = 全局常识（所有人可见），非 NULL = 该成员私有。
+    embedding 存 array('f').tobytes()，embedding_dim 记录维度，model 记录生成模型。
+    """
+
+    __tablename__ = "rag_knowledge"
+    __table_args__ = (
+        UniqueConstraint("member_id", "title", name="uq_rag_member_title"),
+        Index("ix_rag_member_enabled", "member_id", "enabled"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(128))
+    content: Mapped[str] = mapped_column(Text)
+    tags: Mapped[str] = mapped_column(String(128), default="")
+    member_id: Mapped[int | None] = mapped_column(
+        ForeignKey("member.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    embedding: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True)
+    embedding_dim: Mapped[int] = mapped_column(Integer, default=0)
+    model: Mapped[str] = mapped_column(String(64), default="")
+    source: Mapped[str] = mapped_column(String(16), default="manual")
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)
+
+
+class RagCandidate(Base):
+    """常识库自动积累候选池：待用户确认的候选常识。
+
+    对话通道（source="chat"）与执行反馈通道（source="feedback"）写入候选，
+    每日聚合器把 pending 候选汇成一条确认提案，用户确认后才进 rag_knowledge。
+    frequency：同 dedupe_key 再次出现累加，作为聚合排序（频次越高的常识越像稳定事实）。
+    status：pending → 待聚合；approved → 已入库；dismissed → 用户驳回，不再提议。
+    """
+
+    __tablename__ = "rag_candidate"
+    __table_args__ = (
+        UniqueConstraint("dedupe_key", name="uq_rag_candidate_dedupe"),
+        Index("ix_rag_candidate_status", "status"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    title: Mapped[str] = mapped_column(String(128))
+    content: Mapped[str] = mapped_column(Text)
+    tags: Mapped[str] = mapped_column(String(128), default="")
+    member_id: Mapped[int | None] = mapped_column(
+        ForeignKey("member.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    source: Mapped[str] = mapped_column(String(16), default="chat")  # chat / feedback
+    confidence: Mapped[float] = mapped_column(Float, default=0.0)
+    frequency: Mapped[int] = mapped_column(Integer, default=1)
+    dedupe_key: Mapped[str] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    created_at: Mapped[datetime] = _ts()
+    updated_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow, onupdate=utcnow)

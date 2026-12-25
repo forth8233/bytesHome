@@ -175,8 +175,8 @@ def test_f7_migration_chains_current_head() -> None:
                     line.split("=", 1)[1].strip().strip("()").split(",")
                 )
     heads = set(revisions.values()) - downs
-    # V2.3 空间中心管理迁移接在抑制标记之后为新 head
-    assert heads == {"f1a2b3c4d5e6"}
+    # V2.3 空间中心管理与 RAG 常识库两条线由合并迁移收为单 head
+    assert heads == {"c9d0e1f2a3b4"}
     migration = (versions / "d7f8a9b0c1e2_proposal_context.py").read_text()
     assert 'down_revision: str | tuple[str, ...] | None = "c3d4e5f6a7b8"' in migration
     assert "context_json" in migration

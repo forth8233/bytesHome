@@ -108,6 +108,8 @@ class ChatService:
         client,
         sse=None,
         fast_path=None,
+        rag_service=None,
+        accumulation=None,
         timeout_seconds: float = 120.0,
         slow_path_limit_per_minute: int = 20,
     ) -> None:
@@ -119,6 +121,8 @@ class ChatService:
         self._client = client
         self._sse = sse
         self._fast_path = fast_path
+        self._rag_service = rag_service
+        self._accumulation = accumulation
         self._timeout_seconds = max(0.01, float(timeout_seconds))
         self._slow_limit = max(0, int(slow_path_limit_per_minute))
         self._slow_calls: dict[int, deque[float]] = {}
@@ -204,6 +208,8 @@ class ChatService:
             logger.exception("chat.preferences_load_failed", member_id=member.id)
             preferences = {}
 
+        # 首次组装不带 rag：RAG 检索触发 embedding 调用（有计费），必须等
+        # 快路径判定失败、确定走慢路径后才进行，命中快路径时零 embedding。
         messages = build_messages(history, message, preferences=preferences)
         route_result = None
         if self._fast_path is not None:
@@ -216,6 +222,18 @@ class ChatService:
                 route_result = None
         if route_result is not None:
             return await self._finish_fast_path(session_id, route_result)
+
+        rag: list[dict] = []
+        if self._rag_service is not None:
+            try:
+                rag = await self._rag_service.search(
+                    message[:200], member_id=member.id
+                )
+            except Exception:  # noqa: BLE001 - RAG 检索失败必须静默回退到慢路径
+                logger.warning("chat.rag_search_failed", session_id=session_id)
+                rag = []
+        if rag:
+            messages = build_messages(history, message, preferences=preferences, rag=rag)
 
         if not await self._allow_slow_path(member.id):
             logger.warning("chat.slow_path_rate_limited", member_id=member.id)
@@ -457,10 +475,17 @@ class ChatService:
             await session.commit()
 
         # 自动记忆通道：成功路径尽力抽取可沉淀的长期偏好，失败静默不影响回复
+        # 常识积累候选 sink：record_from_chat 自带 enabled/confidence 门禁与容错
         if route_status not in {"degraded", "timeout", "error", "rate_limited"}:
             try:
                 await extract_and_store_memory(
-                    self._client, self._session_factory, member, user_text
+                    self._client,
+                    self._session_factory,
+                    member,
+                    user_text,
+                    candidate_sink=self._accumulation.record_from_chat
+                    if self._accumulation is not None
+                    else None,
                 )
             except Exception:  # noqa: BLE001 - 记忆抽取绝不允许污染对话
                 logger.exception("chat.memory_extract_schedule_failed")

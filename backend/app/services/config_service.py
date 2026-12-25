@@ -204,6 +204,7 @@ DEFAULT_GLOBAL: dict[str, Any] = {
         "session_entity_ttl_seconds": 120,
         "max_candidates": 3,
         "member_rate_limit_per_minute": 30,
+        "golden_set_min_hit_rate": 0.9,
         "voice_enabled": True,
         "voice_max_group_actions": 50,
         "voice_default_steps": {
@@ -227,6 +228,27 @@ DEFAULT_LLM: dict[str, Any] = {
     "temperature": 0.1,
     "timeout": 60,
     "max_tokens": 1024,
+}
+
+DEFAULT_EMBEDDING: dict[str, Any] = {
+    "enabled": False,
+    "provider": "minimax",
+    "model": "embo-01",
+    "api_base": "https://api.minimax.cn/v1",
+    "api_key": "",
+    "top_k": 3,
+    "min_score": 0.35,
+    "timeout": 10,
+}
+
+DEFAULT_RAG_AUTO_ACCUMULATION: dict[str, Any] = {
+    "enabled": False,
+    "daily_time": "20:00",
+    "chat_min_confidence": 0.85,
+    "feedback_accumulate_threshold": 3,
+    "proposal_cap": 10,
+    "expire_hours": 24,
+    "confirm_member_id": "",
 }
 
 DEFAULT_WHITELIST: dict[str, Any] = {
@@ -311,6 +333,14 @@ class ConfigService:
             if key not in self._cache:
                 await self.set(key, value)
                 seeded = True
+        # embedding 配置含 api_key，须加密存储
+        if "llm.embedding" not in self._cache:
+            await self.set("llm.embedding", DEFAULT_EMBEDDING, encrypted=True)
+            seeded = True
+        # 常识积累配置纯 JSON 无密钥，明文存储
+        if "rag.auto_accumulation" not in self._cache:
+            await self.set("rag.auto_accumulation", DEFAULT_RAG_AUTO_ACCUMULATION)
+            seeded = True
         if seeded:
             await self.load()
 
@@ -347,6 +377,66 @@ class ConfigService:
             return {} if which == "fallback" else dict(DEFAULT_LLM)
         merged = dict(DEFAULT_LLM)
         merged.update(value)
+        return merged
+
+    def embedding_settings(self) -> dict[str, Any]:
+        value = self.get("llm.embedding")
+        merged = dict(DEFAULT_EMBEDDING)
+        if isinstance(value, dict):
+            merged.update(value)
+        # shared 的判定：
+        # 1) 显式共用：POST 存 provider=""（空标记）→ 完全跟随主 LLM，改主 LLM 自动联动；
+        # 2) 兼容旧态：同服务商 且 本端 api_base/api_key 留空 → 读取期回退主 LLM 取值。
+        # 这是「只配 LLM 就行」的落点——显式填了自己的值则不被覆盖。
+        merged["shared"] = False
+        provider = str(merged.get("provider") or "")
+        explicit_shared = provider == ""
+        primary = self.get("llm.primary")
+        primary_provider = (
+            str(primary.get("provider") or "") if isinstance(primary, dict) else ""
+        )
+        base_blank = not str(merged.get("api_base") or "").strip()
+        key_blank = not str(merged.get("api_key") or "").strip()
+        shared = bool(
+            isinstance(primary, dict)
+            and (
+                explicit_shared
+                or (primary_provider == provider and (base_blank or key_blank))
+            )
+        )
+        merged["shared"] = shared
+        if shared and isinstance(primary, dict):
+            # 共用态下服务商/模型/地址/密钥全部跟随主 LLM，不再要求单独填写：
+            # 服务商取主 LLM 的 provider；模型取该服务商默认向量模型。
+            merged["provider"] = primary_provider or "minimax"
+            merged["api_base"] = str(primary.get("api_base") or "")
+            merged["api_key"] = str(primary.get("api_key") or "")
+            try:
+                from app.llm.embeddings import EMBEDDING_PROVIDERS
+
+                merged["model"] = EMBEDDING_PROVIDERS.get(
+                    merged["provider"], {}
+                ).get("default_model", str(merged.get("model") or ""))
+            except Exception:  # noqa: BLE001 - 默认模型缺失不影响主流程
+                pass
+        if not str(merged.get("api_base") or "").strip():
+            # 非共用且未显式配置 → 回退该 provider 的默认地址，保持 GET 展示友好。
+            # 延迟导入避免 config_service <-> embeddings 顶层循环依赖。
+            try:
+                from app.llm.embeddings import EMBEDDING_PROVIDERS
+
+                merged["api_base"] = EMBEDDING_PROVIDERS.get(
+                    provider or "minimax", {}
+                ).get("default_base_url", "")
+            except Exception:  # noqa: BLE001 - 默认值缺失不影响主流程
+                merged["api_base"] = ""
+        return merged
+
+    def rag_accumulation_settings(self) -> dict[str, Any]:
+        value = self.get("rag.auto_accumulation")
+        merged = dict(DEFAULT_RAG_AUTO_ACCUMULATION)
+        if isinstance(value, dict):
+            merged.update(value)
         return merged
 
     def ha_settings(self) -> tuple[str, str]:

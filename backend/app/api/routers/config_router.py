@@ -5,9 +5,15 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import AdminUser, ConfigDep, HADep
 from app.ha.adapter import HAAdapter
+from app.llm.embeddings import EMBEDDING_PROVIDERS, EmbedClient
 from app.llm.providers import PROVIDERS, get_provider, probe
 from app.safety.whitelist import WhitelistRules
-from app.services.config_service import DEFAULT_GLOBAL, DEFAULT_LLM
+from app.services.config_service import (
+    DEFAULT_EMBEDDING,
+    DEFAULT_GLOBAL,
+    DEFAULT_LLM,
+    DEFAULT_RAG_AUTO_ACCUMULATION,
+)
 
 router = APIRouter(prefix="/api/config", tags=["config"])
 
@@ -46,6 +52,41 @@ class LLMTestIn(BaseModel):
     model_name: str | None = None
     api_base: str | None = None
     api_key: str | None = None
+
+
+class EmbeddingIn(BaseModel):
+    enabled: bool = False
+    provider: str = "minimax"
+    model: str = ""
+    api_base: str | None = None
+    api_key: str | None = None
+    top_k: int = 3
+    min_score: float = 0.35
+    timeout: int = 10
+    shared: bool | None = None  # 显式共用标记：True → 存空，读取期完全跟随主 LLM
+
+
+class EmbeddingTestIn(BaseModel):
+    provider: str | None = None
+    model: str | None = None
+    api_base: str | None = None
+    api_key: str | None = None
+
+
+class RagAutoAccumulationIn(BaseModel):
+    enabled: bool = False
+    daily_time: str = "20:00"
+    chat_min_confidence: float = 0.85
+    feedback_accumulate_threshold: int = 3
+    proposal_cap: int = 10
+    expire_hours: int = 24
+    confirm_member_id: str | int | None = ""
+
+
+def _mask_embedding(config: dict[str, Any]) -> dict[str, Any]:
+    masked = dict(config)
+    masked["api_key"] = "***" if config.get("api_key") else ""
+    return masked
 
 
 def _mask_llm(config: dict[str, Any]) -> dict[str, Any]:
@@ -240,3 +281,127 @@ async def test_llm(payload: LLMTestIn, _: AdminUser, config: ConfigDep) -> dict[
         model=payload.model_name or current.get("model_name") or "",
     )
     return {"ok": ok, "message": message}
+
+
+@router.get("/embedding")
+async def get_embedding_config(_: AdminUser, config: ConfigDep) -> dict[str, Any]:
+    settings = config.embedding_settings()
+    return {
+        "settings": _mask_embedding(settings),
+        "shared": bool(settings.get("shared")),
+        "providers": {
+            name: {"label": meta["label"], "default_base_url": meta["default_base_url"]}
+            for name, meta in EMBEDDING_PROVIDERS.items()
+        },
+        "defaults": _mask_embedding(DEFAULT_EMBEDDING),
+    }
+
+
+@router.post("/embedding")
+async def update_embedding_config(
+    payload: EmbeddingIn, _: AdminUser, config: ConfigDep
+) -> dict[str, Any]:
+    if payload.provider not in EMBEDDING_PROVIDERS and not payload.shared:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"unknown embedding provider: {payload.provider}",
+        )
+    current = config.embedding_settings()
+    api_key = payload.api_key
+    if api_key == "***":
+        # "***" = 前端看到被掩码的值原样回传。区分：
+        # - 非 minimax（如 ollama）：本就不存 key → 空；
+        # - 正共用主 LLM：继承的 key 绝不能落盘成显式配置（否则切断共用）→ 空，保持继承；
+        # - 其余（独立显式配置）：保持既有 key。
+        shared_now = bool(current.get("shared"))
+        api_key = "" if (payload.provider != "minimax" or shared_now) else current.get("api_key", "")
+
+    # 显式共用（shared=True，来自「共用 LLM」形态的保存）：
+    # 服务商/模型/地址/密钥全部存空，读取期由 embedding_settings() 从主 LLM 继承，
+    # 实现「只配 LLM 就行」。无 shared 标记的旧前端/旧行为按原逻辑处理（保持兼容）。
+    if payload.shared:
+        provider = ""
+        model = ""
+    else:
+        provider = payload.provider
+        model = (
+            payload.model
+            or str(current.get("model") or "")
+            or EMBEDDING_PROVIDERS.get(payload.provider, {}).get("default_model", "")
+        )
+
+    merged = {
+        "enabled": bool(payload.enabled),
+        "provider": provider,
+        "model": model,
+        # 空 base/key 存空而非沿用旧值：读取期由 embedding_settings() 按"同 provider"回退主 LLM，
+        # 用户只配 LLM 即可共用；显式填值则被持久化为专用配置。
+        # 显式共用（shared=True）时地址/密钥一律存空，DB 不留显式残留，读取期完全跟随主 LLM。
+        "api_base": "" if payload.shared else (payload.api_base or "").strip(),
+        "api_key": "" if payload.shared else api_key,
+        "top_k": min(max(int(payload.top_k), 1), 10),
+        "min_score": min(max(float(payload.min_score), 0.0), 1.0),
+        "timeout": min(max(int(payload.timeout), 1), 60),
+    }
+    await config.set("llm.embedding", merged, encrypted=True)
+    return {"saved": True, "shared": bool(config.embedding_settings().get("shared")), "settings": _mask_embedding(merged)}
+
+
+@router.post("/embedding/test")
+async def test_embedding(
+    payload: EmbeddingTestIn, _: AdminUser, config: ConfigDep
+) -> dict[str, Any]:
+    current = config.embedding_settings()
+    client = EmbedClient(config)
+    ok, message = await client.probe(
+        provider=payload.provider or current.get("provider"),
+        model=payload.model or current.get("model") or "",
+        api_base=payload.api_base or current.get("api_base") or "",
+        api_key=payload.api_key or current.get("api_key") or "",
+    )
+    return {"ok": ok, "message": message}
+
+
+@router.get("/rag-auto-accumulation")
+async def get_rag_accumulation_config(_: AdminUser, config: ConfigDep) -> dict[str, Any]:
+    settings = config.rag_accumulation_settings()
+    confirm_member_id = str(settings.get("confirm_member_id") or "")
+    return {
+        "settings": settings | {"confirm_member_id": confirm_member_id},
+        "defaults": dict(DEFAULT_RAG_AUTO_ACCUMULATION),
+    }
+
+
+@router.post("/rag-auto-accumulation")
+async def update_rag_accumulation_config(
+    payload: RagAutoAccumulationIn, _: AdminUser, config: ConfigDep
+) -> dict[str, Any]:
+    try:
+        hh, mm = str(payload.daily_time).strip().split(":")
+        hour, minute = int(hh), int(mm)
+        if not (0 <= hour <= 23 and 0 <= minute <= 59):
+            raise ValueError
+    except (ValueError, AttributeError) as exc:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY, "daily_time must be HH:MM"
+        ) from exc
+
+    confirm_member_id = payload.confirm_member_id
+    if confirm_member_id is None:
+        confirm_member_id = ""
+    try:
+        confirm_id = int(confirm_member_id) if str(confirm_member_id) else ""
+    except (ValueError, TypeError):
+        confirm_id = ""
+
+    merged = {
+        "enabled": bool(payload.enabled),
+        "daily_time": f"{hour:02d}:{minute:02d}",
+        "chat_min_confidence": min(max(float(payload.chat_min_confidence), 0.0), 1.0),
+        "feedback_accumulate_threshold": max(int(payload.feedback_accumulate_threshold), 1),
+        "proposal_cap": min(max(int(payload.proposal_cap), 1), 50),
+        "expire_hours": min(max(int(payload.expire_hours), 1), 168),
+        "confirm_member_id": confirm_id,
+    }
+    await config.set("rag.auto_accumulation", merged)
+    return {"saved": True, "settings": merged}
