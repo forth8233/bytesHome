@@ -135,6 +135,7 @@ async def test_habits_overview_and_delete_with_audit(session) -> None:
     overview = await habits_overview(session, admin)
     assert overview["category_counts"]["environment"] == 1
     assert overview["category_counts"]["routine"] == 1
+    assert overview["member_count"] == 2  # 成员账号数，不是习惯条数
     assert overview["spaces"][0]["by_time_bucket"]["evening"][0]["dimension"] == "climate_temp"
     assert overview["spaces"][0]["readiness_counts"]["observe"] == 1
 

@@ -1428,6 +1428,10 @@ class FastPathEngine:
                 number = float(value)
             except (TypeError, ValueError):
                 continue
+            if metric == "temperature":
+                unit = str(attributes.get("unit_of_measurement") or "").strip()
+                if unit in ("°F", "℉", "F"):
+                    number = round((number - 32.0) * 5.0 / 9.0, 1)
             area_id = self._area_of(entity_id)
             candidates.append((entity_id, number, area_id))
         if target and target not in {"家", "家里", "全屋", "全宅", "整个家"}:

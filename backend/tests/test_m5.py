@@ -636,3 +636,20 @@ def test_fastpath_test_and_stats_endpoints(client, auth_headers) -> None:
     stats = client.get("/api/stats/fastpath", headers=auth_headers)
     assert stats.status_code == 200
     assert stats.json()["available"] is True
+
+
+async def test_temperature_query_converts_fahrenheit_to_celsius(env) -> None:
+    # 去掉空调的 current_temperature，让客厅温度只来自华氏温湿度计
+    env.adapter.cache.states["climate.living"]["attributes"].pop("current_temperature")
+    env.adapter.cache.states["sensor.living_temp"] = {
+        "state": "74.66",
+        "attributes": {
+            "friendly_name": "客厅温度",
+            "device_class": "temperature",
+            "unit_of_measurement": "°F",
+        },
+        "last_updated": OLD,
+    }
+    result = await env.engine.route(member(), "客厅温度是多少")
+    assert result.status == "executed"
+    assert "23.7 度" in result.reply

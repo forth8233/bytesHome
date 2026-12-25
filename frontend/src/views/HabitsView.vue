@@ -15,7 +15,7 @@ const selectedCategory = ref(null)
 const deletingId = ref(null)
 
 const CATEGORY_LABELS = {
-  member: '家庭成员',
+  member: '成员信息',
   lifestyle: '生活偏好',
   routine: '作息习惯',
   environment: '环境偏好',
@@ -213,6 +213,10 @@ onMounted(load)
             <span class="muted">{{ CATEGORY_LABELS[category] }}</span>
           </button>
         </div>
+        <p class="muted" style="margin: 8px 0 0">
+          以上是管家学到的习惯/偏好按分类的条数，不是成员账号数；成员账号当前
+          {{ data.member_count ?? 0 }} 个，在「配置」页的成员管理里维护。
+        </p>
         <p v-if="selectedCategory" class="muted" style="margin: 8px 0 0">
           正在只看「{{ CATEGORY_LABELS[selectedCategory] }}」，再点一次该卡片恢复全部。
         </p>

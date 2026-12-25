@@ -886,6 +886,9 @@ async def habits_overview(session: AsyncSession, actor: Member) -> dict[str, Any
         })
     return {
         "category_counts": category_counts,
+        "member_count": int(
+            await session.scalar(select(func.count()).select_from(Member)) or 0
+        ),
         "total_habits": len(rows),
         "habits": [_serialize_preference(row) for row in rows],
         "spaces": space_profiles,
