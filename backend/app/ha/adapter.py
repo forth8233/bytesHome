@@ -82,7 +82,11 @@ class HAAdapter:
             return 0
         states = await self.rest.get_states()
         rules = self._config.whitelist()
-        allowed = [item for item in states if rules.entity_allowed(item.get("entity_id", ""))]
+        allowed = [
+            item for item in states
+            if rules.entity_allowed(item.get("entity_id", ""))
+            or rules.entity_observed(item.get("entity_id", ""))
+        ]
         await self.cache.replace_all(allowed)
         self.last_snapshot_at = datetime.now(timezone.utc).replace(tzinfo=None)
         logger.info(
@@ -100,14 +104,17 @@ class HAAdapter:
         entity_id = data.get("entity_id")
         if not entity_id:
             return
-        if not self._config.whitelist().entity_allowed(entity_id):
+        rules = self._config.whitelist()
+        controllable = rules.entity_allowed(entity_id)
+        if not controllable and not rules.entity_observed(entity_id):
             return
         new_state = data.get("new_state")
         if new_state is None:
             await self.cache.remove(entity_id)
         else:
             await self.cache.upsert(new_state)
-        if self.event_sink is not None:
+        # 只读观测实体只更新缓存，不进事件管道（不触发推理/提案）
+        if controllable and self.event_sink is not None:
             await self.event_sink(
                 RawEvent(
                     event_id=str((event.get("context") or {}).get("id") or ""),

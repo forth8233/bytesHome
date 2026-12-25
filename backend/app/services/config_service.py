@@ -266,6 +266,8 @@ DEFAULT_WHITELIST: dict[str, Any] = {
             "automation.*",
         ],
         "deny": [],
+        # 只读观测：进状态缓存供查询和环境观测，不进事件管道（不触发推理）
+        "observe": ["sensor.*"],
     },
     "services": {
         "allow": [
