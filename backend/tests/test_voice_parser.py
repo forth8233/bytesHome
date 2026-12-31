@@ -420,7 +420,7 @@ def test_extreme_ambiguity_lists_function_options(floor_env) -> None:
     result = parse(parser, resolver, "客厅窗帘调到最大", states=states)
     assert result is not None
     assert result.status == "clarify"
-    assert set(result.slots.function_options) == {"angle", "course"}
+    assert set(result.slots.function_options) == {"angle", "position"}
     assert "请选择" in result.reply
     assert "角度" in result.reply and "行程" in result.reply
 

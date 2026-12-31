@@ -13,6 +13,7 @@ from app.fastpath.capabilities import (
     DeviceCapability,
     FunctionSpec,
     build_capability,
+    normalize_function,
 )
 from app.fastpath.entities import AliasRecord, EntityRef, EntityResolver
 from app.fastpath.grammar import DOMAIN_WORDS
@@ -55,7 +56,7 @@ DOMAIN_PREFERENCE = {
     "light": ("brightness", "colorTemp", "color", "status"),
     "climate": ("targetTemp", "mode", "speed", "status"),
     "water_heater": ("targetTemp", "mode", "status"),
-    "cover": ("course", "angle", "status"),
+    "cover": ("position", "angle", "status"),
     "media_player": ("volume", "source", "playback", "upDown", "mute", "stop", "status"),
     "fan": ("speed", "mode", "status"),
     "humidifier": ("targetHumidity", "mode", "status"),
@@ -67,7 +68,7 @@ DOMAIN_PREFERENCE = {
 DEFAULT_FUNCTIONS = {
     "relative": (
         "brightness",
-        "course",
+        "position",
         "volume",
         "targetTemp",
         "speed",
@@ -661,7 +662,13 @@ class VoiceParser:
 
         spans = _Spans(len(normalized))
         slots = VoiceSlots(original=raw)
-        self._steps = {**DEFAULT_STEPS, **(settings.get("voice_default_steps") or {})}
+        self._steps = {
+            **DEFAULT_STEPS,
+            **{
+                normalize_function(key): value
+                for key, value in (settings.get("voice_default_steps") or {}).items()
+            },
+        }
         targets, clarify = self._target(
             normalized, spans, slots, states, resolver, member, view_patterns
         )
@@ -1168,6 +1175,14 @@ class VoiceParser:
         direction = self._find_first(text, spans, self._lexicon.increase_bases)
         if direction is None:
             direction = self._find_first(text, spans, self._lexicon.decrease_bases)
+        if (
+            direction is not None
+            and enum is not None
+            and direction[0] in ("上", "下")
+            and direction[2] == enum[3]
+        ):
+            # 「关上窗帘/拉上窗帘」的上是状态动词补语，不是相对调节方向
+            direction = None
         direction_end: int | None = None
         if direction is not None:
             key, (sign, functions), start, end = direction
@@ -1495,14 +1510,14 @@ class VoiceParser:
                 continue
             position = self._position_value(target.capability, slots)
             if position is not None:
-                spec = target.capability.spec("course")
+                spec = target.capability.spec("position")
                 action, new_value, _, error = self._number_action(
                     spec, target, position
                 )
                 if error:
                     return self._reject(slots, error)
                 actions.append(action)
-                function_used = "course"
+                function_used = "position"
                 value_used = new_value
                 amount_used = None
                 unit_used = spec.unit
@@ -1743,7 +1758,7 @@ class VoiceParser:
             shown = round(raw / spec.write_factor, 2)
         elif spec.name in (
             "brightness",
-            "course",
+            "position",
             "angle",
             "targetHumidity",
             "volume",
@@ -2100,16 +2115,16 @@ class VoiceParser:
         return prefix + parts[0] + "".join(f"、{part}" for part in parts[1:]) + "。"
 
     def _cover_query_reply(self, target: VoiceEntity, prefix: str) -> str:
-        course = self._number_text(target, "course")
+        position = self._number_text(target, "position")
         angle = self._number_text(target, "angle")
-        if not course and not angle:
+        if not position and not angle:
             return f"{prefix}不支持查询功能。"
-        if course:
-            if float(course) <= 0:
+        if position:
+            if float(position) <= 0:
                 return f"{prefix}已关闭。"
             if angle:
-                return f"{prefix}已打开{course}%，角度{angle}°。"
-            return f"{prefix}已打开{course}%。"
+                return f"{prefix}已打开{position}%，角度{angle}°。"
+            return f"{prefix}已打开{position}%。"
         state = "已打开" if self._on(target) else "已关闭"
         return f"{prefix}{state}，角度{angle}°。"
 
@@ -2198,9 +2213,9 @@ class VoiceParser:
         """“窗帘打开一半/打开 30%”落到行程而不是单纯开合。"""
         if slots.op != "state" or slots.value is None:
             return None
-        if not capability.supports("course"):
+        if not capability.supports("position"):
             return None
-        if slots.enum not in ("on", "open") and slots.function != "course":
+        if slots.enum not in ("on", "open") and slots.function != "position":
             return None
         return slots.value * 100 if slots.value <= 1 else slots.value
 
@@ -2576,7 +2591,7 @@ def _value_candidates(value: float) -> list[str]:
     if value < 0:
         return ["targetTemp"]
     if value <= 100:
-        return ["brightness", "course", "volume", "angle", "targetHumidity", "targetTemp"]
+        return ["brightness", "position", "volume", "angle", "targetHumidity", "targetTemp"]
     if value < 2000:
         return ["targetTemp", "colorTemp"]
     return ["colorTemp"]

@@ -208,3 +208,49 @@ async def test_learning_loop_local_stores(env, tmp_path):
     result = await env.engine.route(admin(), "晚安模式")
     assert result is not None and result.status == "executed", result
     assert env.adapter.calls[-1][0:2] == ("light", "turn_off")
+
+
+@pytest.mark.parametrize(
+    ("phrase", "expected_position"),
+    [
+        ("客厅窗帘拉到50%", 50),
+        ("窗帘拉到百分之二十", 20),
+        ("客厅窗帘开到80%", 80),
+    ],
+)
+async def test_curtain_position_end_to_end(env, phrase, expected_position):
+    # 窗帘行程功能名统一为 position，动作对齐 HA set_cover_position。
+    result = await env.engine.route(admin(), phrase)
+    assert result is not None and result.status == "executed", (phrase, result)
+    call = env.adapter.calls[-1]
+    assert call[0:2] == ("cover", "set_cover_position"), (phrase, call)
+    assert call[2]["position"] == expected_position, (phrase, call)
+
+
+async def test_close_curtain_with_shang_end_to_end(env):
+    # 「关上」的上是补语不是相对调节方向，不能误判 relative。
+    result = await env.engine.route(admin(), "关上窗帘")
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("cover", "close_cover")
+
+
+def test_old_course_lexicon_maps_to_position():
+    # 旧词库 course 标识导入时映射为 position，不丢功能。
+    from app.fastpath.capabilities import build_capability
+    from app.fastpath.voice_lexicon import parse_row, split_functions
+
+    assert split_functions("brightness,course,volume") == (
+        "brightness",
+        "position",
+        "volume",
+    )
+    entries = parse_row(["功能名称", "行程", None, "course", None, 1])
+    assert entries[0].canonical == "position"
+    capability = build_capability(
+        "cover.living",
+        {"state": "open", "attributes": {"current_position": 60}},
+    )
+    assert capability.supports("position")
+    assert capability.supports("course")  # 兼容别名
+    assert capability.spec("course").service == "set_cover_position"
+    assert capability.spec("course").field == "position"

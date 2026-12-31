@@ -53,7 +53,7 @@ class Config:
             service_allow=(
                 "light.turn_on", "light.turn_off",
                 "climate.turn_on", "climate.turn_off", "climate.set_temperature",
-                "climate.set_hvac_mode",
+                "climate.set_hvac_mode", "climate.set_fan_mode",
                 "cover.open_cover", "cover.close_cover", "cover.set_cover_position",
                 "media_player.turn_on", "media_player.turn_off",
                 "media_player.volume_set", "media_player.volume_mute",

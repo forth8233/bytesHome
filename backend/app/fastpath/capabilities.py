@@ -6,13 +6,22 @@ from typing import Any
 DEFAULT_STEPS = {
     "brightness": 10.0,
     "colorTemp": 500.0,
-    "course": 10.0,
+    "position": 10.0,
     "angle": 10.0,
     "targetTemp": 1.0,
     "volume": 10.0,
     "speed": 1.0,
     "targetHumidity": 5.0,
 }
+
+# 旧词库/旧配置把窗帘行程叫 course，现统一为 position（与 HA cover 的
+# current_position/set_cover_position 对齐）；导入与查询时自动映射兼容。
+FUNCTION_ALIASES = {"course": "position"}
+
+
+def normalize_function(function: str) -> str:
+    return FUNCTION_ALIASES.get(function, function)
+
 
 FUNCTION_LABELS = {
     "brightness": "亮度",
@@ -24,7 +33,7 @@ FUNCTION_LABELS = {
     "coolTemp": "冷光",
     "warmTemp": "暖光",
     "targetHumidity": "湿度",
-    "course": "行程",
+    "position": "行程",
     "angle": "角度",
     "volume": "音量",
     "source": "音源",
@@ -169,10 +178,10 @@ class DeviceCapability:
     functions: dict[str, FunctionSpec]
 
     def spec(self, function: str) -> FunctionSpec | None:
-        return self.functions.get(function)
+        return self.functions.get(normalize_function(function))
 
     def supports(self, function: str) -> bool:
-        return function in self.functions
+        return normalize_function(function) in self.functions
 
     @property
     def controllable(self) -> bool:
@@ -355,8 +364,8 @@ def _cover_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     attributes = _attrs(state)
     functions: dict[str, FunctionSpec] = {"status": _status_spec("cover")}
     if attributes.get("current_position") is not None:
-        course = _number(
-            "course",
+        position = _number(
+            "position",
             "current_position",
             unit="%",
             minimum=0,
@@ -364,8 +373,8 @@ def _cover_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
             service="set_cover_position",
             field_name="position",
         )
-        if course is not None:
-            functions["course"] = course
+        if position is not None:
+            functions["position"] = position
     if attributes.get("current_tilt_position") is not None:
         angle = _number(
             "angle",

@@ -46,6 +46,12 @@ MODE_RE = re.compile(r"(?:把|将)?(?P<target>.*?)(?P<mode>制冷|制热|除湿|
 BRIGHTNESS_RE = re.compile(
     r"(?:把|将)?(?P<target>.*?)(?:亮度)?(?:调到|调至|设为|设成|调成|改成)?(?P<value>\d{1,3})%"
 )
+COVER_POSITION_RE = re.compile(
+    r"(?:把|将)?(?P<target>.*?(?:窗帘|卷帘|百叶窗))"
+    r"(?:行程|开合度?)?(?:拉到|开到|关到|调到|调至|设为|设成|调成|改成|打开|拉开)?"
+    r"(?P<value>\d{1,3})%"
+)
+_PERCENT_CN_RE = re.compile(r"百分之([零〇一二两三四五六七八九十百]+|\d+(?:\.\d+)?)")
 
 MODE_VALUES = {
     "制冷": "cool",
@@ -218,6 +224,8 @@ def parse_intent(text: str) -> ParsedIntent | None:
     text = normalize(text)
     if not text:
         return None
+    if any(word in text for word in ("窗帘", "卷帘", "百叶窗")):
+        text = _percent_to_symbol(text)
     if len(text) > 64:
         return None
     if any(word in text for word in MULTI_WORDS):
@@ -265,7 +273,33 @@ def _parse_query(text: str, original: str) -> ParsedIntent | None:
     return None
 
 
+def _percent_to_symbol(text: str) -> str:
+    from app.fastpath.normalize import _cn_to_int
+
+    def repl(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        value = _cn_to_int(raw) if not raw[0].isdigit() else float(raw)
+        return f"{value:g}%" if value is not None else match.group(0)
+
+    return _PERCENT_CN_RE.sub(repl, text)
+
+
 def _parse_climate_or_brightness(text: str, original: str) -> ParsedIntent | None:
+    if "%" in text and any(word in text for word in ("窗帘", "卷帘", "百叶窗")):
+        match = COVER_POSITION_RE.search(text)
+        if match:
+            value = int(match.group("value"))
+            if 0 <= value <= 100:
+                return ParsedIntent(
+                    kind="control",
+                    op="set_position",
+                    domain="cover",
+                    service="set_cover_position",
+                    target=_clean_target(match.group("target")),
+                    data={"position": value},
+                    original=original,
+                )
+        return None
     if "%" in text or "亮度" in text:
         match = BRIGHTNESS_RE.search(text)
         if match:

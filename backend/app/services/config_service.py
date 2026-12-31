@@ -208,7 +208,7 @@ DEFAULT_GLOBAL: dict[str, Any] = {
         "voice_default_steps": {
             "brightness": 10,
             "colorTemp": 500,
-            "course": 10,
+            "position": 10,
             "angle": 10,
             "targetTemp": 1.0,
             "volume": 10,

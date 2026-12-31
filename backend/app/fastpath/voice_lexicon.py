@@ -115,11 +115,19 @@ def split_aliases(value: Any) -> list[str]:
     return result
 
 
+# 旧词库窗帘行程标识 course，导入时映射为 position 兼容。
+_FUNCTION_ALIASES = {"course": "position"}
+
+
 def split_functions(value: Any) -> tuple[str, ...]:
     text = cell_text(value)
     if not text:
         return ()
-    return tuple(item.strip() for item in _FUNCTION_SPLIT.split(text) if item.strip())
+    return tuple(
+        _FUNCTION_ALIASES.get(item.strip(), item.strip())
+        for item in _FUNCTION_SPLIT.split(text)
+        if item.strip()
+    )
 
 
 def _canonical(
@@ -130,7 +138,7 @@ def _canonical(
     if lexicon in ("areaName", "sceneName", "deviceName"):
         return term
     if lexicon in ("function", "enum", "deviceType"):
-        return identifier or term
+        return _FUNCTION_ALIASES.get(identifier, identifier) or term
     if lexicon == "unit":
         return term if identifier in ("", "model") else identifier
     if lexicon == "max":
