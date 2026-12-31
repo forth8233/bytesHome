@@ -7,7 +7,8 @@ DEFAULT_STEPS = {
     "brightness": 10.0,
     "colorTemp": 500.0,
     "position": 10.0,
-    "angle": 10.0,
+    "tilt": 10.0,
+    "swingAngle": 10.0,
     "targetTemp": 1.0,
     "volume": 10.0,
     "speed": 1.0,
@@ -19,6 +20,10 @@ DEFAULT_STEPS = {
 # coolTemp/warmTemp（冷光/暖光是双色混光百分比、不是温度）→coolWhite/warmWhite；
 # upDown（上一曲/下一曲）→track（HA media_next_track/media_previous_track）；
 # fault（故障码）→faultCode。
+# angle 已拆分：百叶倾斜 tilt（%，HA cover current_tilt_position）与空调摆风
+# swingAngle（°，HA climate swing_mode/厂商角度属性）语义不同，不能无上下文
+# 一对一映射，须按设备域判定（见 normalize_function 的 domain 参数），
+# 无法判定时保留 angle 由上层落慢路径，不猜。
 FUNCTION_ALIASES = {
     "course": "position",
     "coolTemp": "coolWhite",
@@ -41,7 +46,13 @@ def normalize_device_type(device_type: str) -> str:
     return DEVICE_TYPE_ALIASES.get(device_type, device_type)
 
 
-def normalize_function(function: str) -> str:
+def normalize_function(function: str, domain: str | None = None) -> str:
+    if function == "angle":
+        if domain == "cover":
+            return "tilt"
+        if domain == "climate":
+            return "swingAngle"
+        return "angle"
     return FUNCTION_ALIASES.get(function, function)
 
 
@@ -56,6 +67,9 @@ FUNCTION_LABELS = {
     "warmWhite": "暖光",
     "targetHumidity": "湿度",
     "position": "行程",
+    "tilt": "倾斜角度",
+    "swingAngle": "摆风角度",
+    "swingMode": "摆风模式",
     "angle": "角度",
     "volume": "音量",
     "source": "音源",
@@ -201,10 +215,10 @@ class DeviceCapability:
     functions: dict[str, FunctionSpec]
 
     def spec(self, function: str) -> FunctionSpec | None:
-        return self.functions.get(normalize_function(function))
+        return self.functions.get(normalize_function(function, self.domain))
 
     def supports(self, function: str) -> bool:
-        return normalize_function(function) in self.functions
+        return normalize_function(function, self.domain) in self.functions
 
     @property
     def controllable(self) -> bool:
@@ -377,6 +391,52 @@ def _climate_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     )
     if speed is not None:
         functions["speed"] = speed
+    # 摆风：HA 标准只有 swing_mode 枚举（off/on/vertical/horizontal/both），
+    # 无标准角度服务。厂商若把角度档位暴露为 swing_modes 数值字符串，
+    # swingAngle 可经 set_swing_mode 写角度档；厂商角度属性（swing_angle 等）
+    # 只读展示，数值控制无标准服务时由上层落慢路径，不编造服务。
+    swing_modes = [str(v) for v in (attributes.get("swing_modes") or ()) if v]
+    numeric_modes = []
+    for value in swing_modes:
+        try:
+            numeric_modes.append(float(value))
+        except ValueError:
+            pass
+    if swing_modes and len(numeric_modes) == len(swing_modes):
+        spec = _number(
+            "swingAngle",
+            "swing_mode",
+            unit="°",
+            minimum=min(numeric_modes),
+            maximum=max(numeric_modes),
+            service="set_swing_mode",
+            field_name="swing_mode",
+        )
+        if spec is not None:
+            functions["swingAngle"] = spec
+    elif swing_modes:
+        swing = _enum(
+            "swingMode",
+            "swing_mode",
+            swing_modes,
+            service="set_swing_mode",
+            field_name="swing_mode",
+        )
+        if swing is not None:
+            functions["swingMode"] = swing
+    for attr in ("swing_angle", "vertical_swing_angle", "horizontal_swing_angle"):
+        if attributes.get(attr) is not None and "swingAngle" not in functions:
+            try:
+                minimum = float(attributes.get("min_swing_angle") or 0)
+                maximum = float(attributes.get("max_swing_angle") or 180)
+            except (TypeError, ValueError):
+                minimum, maximum = 0.0, 180.0
+            spec = _number(
+                "swingAngle", attr, unit="°", minimum=minimum, maximum=maximum
+            )
+            if spec is not None:
+                functions["swingAngle"] = replace(spec, readonly=True)
+            break
     return functions
 
 
@@ -399,17 +459,17 @@ def _cover_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
         if position is not None:
             functions["position"] = position
     if attributes.get("current_tilt_position") is not None:
-        angle = _number(
-            "angle",
+        tilt = _number(
+            "tilt",
             "current_tilt_position",
-            unit="°",
+            unit="%",
             minimum=0,
             maximum=100,
             service="set_cover_tilt_position",
             field_name="tilt_position",
         )
-        if angle is not None:
-            functions["angle"] = angle
+        if tilt is not None:
+            functions["tilt"] = tilt
     return functions
 
 
@@ -618,7 +678,7 @@ def build_capability(
         functions = {}
 
     if profile:
-        functions = _apply_profile(functions, profile)
+        functions = _apply_profile(functions, profile, domain)
 
     return DeviceCapability(
         entity_id=entity_id,
@@ -631,20 +691,20 @@ def build_capability(
 
 
 def _apply_profile(
-    functions: dict[str, FunctionSpec], profile: dict[str, Any]
+    functions: dict[str, FunctionSpec], profile: dict[str, Any], domain: str = ""
 ) -> dict[str, FunctionSpec]:
     result = dict(functions)
     for name in profile.get("disabled") or ():
-        result.pop(normalize_function(str(name)), None)
+        result.pop(normalize_function(str(name), domain), None)
     for name, step in (profile.get("steps") or {}).items():
-        name = normalize_function(str(name))
+        name = normalize_function(str(name), domain)
         if name in result:
             try:
                 result[name] = replace(result[name], step=float(step))
             except (TypeError, ValueError):
                 continue
     for name, bounds in (profile.get("ranges") or {}).items():
-        name = normalize_function(str(name))
+        name = normalize_function(str(name), domain)
         if name not in result or not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
             continue
         try:

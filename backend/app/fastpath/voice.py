@@ -55,9 +55,9 @@ DOMAIN_TYPE_HINTS = {
 
 DOMAIN_PREFERENCE = {
     "light": ("brightness", "colorTemp", "color", "status"),
-    "climate": ("targetTemp", "mode", "speed", "status"),
+    "climate": ("targetTemp", "mode", "speed", "swingMode", "swingAngle", "status"),
     "water_heater": ("targetTemp", "mode", "status"),
-    "cover": ("position", "angle", "status"),
+    "cover": ("position", "tilt", "status"),
     "media_player": ("volume", "source", "playback", "track", "mute", "stop", "status"),
     "fan": ("speed", "mode", "status"),
     "humidifier": ("targetHumidity", "mode", "status"),
@@ -73,7 +73,8 @@ DEFAULT_FUNCTIONS = {
         "volume",
         "targetTemp",
         "speed",
-        "angle",
+        "tilt",
+        "swingAngle",
         "targetHumidity",
         "colorTemp",
     ),
@@ -164,6 +165,10 @@ VALUE_LABELS = {
     "low": "低档",
     "medium": "中档",
     "high": "高档",
+    "vertical": "上下摆风",
+    "horizontal": "左右摆风",
+    "both": "全向摆风",
+    "on": "开启",
 }
 
 ALLOWED_RESIDUE = (
@@ -663,13 +668,14 @@ class VoiceParser:
 
         spans = _Spans(len(normalized))
         slots = VoiceSlots(original=raw)
-        self._steps = {
-            **DEFAULT_STEPS,
-            **{
-                normalize_function(key): value
-                for key, value in (settings.get("voice_default_steps") or {}).items()
-            },
-        }
+        configured_steps = {}
+        for key, value in (settings.get("voice_default_steps") or {}).items():
+            if key == "angle":  # 旧配置 angle 步长同时适用于 tilt/swingAngle
+                configured_steps.setdefault("tilt", value)
+                configured_steps.setdefault("swingAngle", value)
+            else:
+                configured_steps[normalize_function(key)] = value
+        self._steps = {**DEFAULT_STEPS, **configured_steps}
         targets, clarify = self._target(
             normalized, spans, slots, states, resolver, member, view_patterns
         )
@@ -788,7 +794,12 @@ class VoiceParser:
 
     def build_with_function(
         self, slots: VoiceSlots, function: str, *, states: dict[str, dict]
-    ) -> VoiceResult:
+    ) -> VoiceResult | None:
+        if function == "angle":
+            domain = slots.targets[0].domain if slots.targets else None
+            function = normalize_function(function, domain)
+            if function == "angle":
+                return None  # 旧 angle 无法按设备域判定，落慢路径不猜
         slots.function = function
         slots.candidates = ()
         slots.function_options = ()
@@ -1493,7 +1504,30 @@ class VoiceParser:
 
     def _control_result(
         self, slots: VoiceSlots, states: dict[str, dict]
-    ) -> VoiceResult:
+    ) -> VoiceResult | None:
+        # angle 拆分后的降级：旧 angle 无法按设备域判定、swingAngle 无标准
+        # 角度服务（只读厂商属性）、tilt/swingAngle 单位不符时落慢路径，
+        # 不猜、不编造服务。
+        if slots.function == "angle" and any(
+            normalize_function("angle", target.domain) == "angle"
+            for target in slots.targets
+        ):
+            return None
+        resolved = {
+            normalize_function(slots.function, target.domain)
+            for target in slots.targets
+        } if slots.function else set()
+        if resolved == {"swingAngle"} and any(
+            (spec := target.capability.spec("swingAngle")) is None
+            or spec.readonly
+            or not spec.service
+            for target in slots.targets
+        ):
+            return None
+        if slots.unit and resolved and resolved <= {"tilt", "swingAngle"}:
+            expected = "%" if resolved == {"tilt"} else "°"
+            if not _unit_compatible(slots.unit, expected):
+                return None
         ambiguous = self._function_ambiguity(slots)
         if ambiguous is not None:
             return ambiguous
@@ -1760,7 +1794,8 @@ class VoiceParser:
         elif spec.name in (
             "brightness",
             "position",
-            "angle",
+            "tilt",
+            "swingAngle",
             "targetHumidity",
             "volume",
             "speed",
@@ -1770,6 +1805,8 @@ class VoiceParser:
         else:
             raw = round(value, 1)
             shown = raw
+        if spec.name == "swingAngle" and spec.service == "set_swing_mode":
+            raw = str(int(round(value)))  # 厂商角度档位以 swing_mode 字符串暴露
         if spec.name == "targetTemp" and spec.unit not in ("°F",):
             raw = round(float(raw), 1)
             shown = raw
@@ -2117,17 +2154,17 @@ class VoiceParser:
 
     def _cover_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         position = self._number_text(target, "position")
-        angle = self._number_text(target, "angle")
-        if not position and not angle:
+        tilt = self._number_text(target, "tilt")
+        if not position and not tilt:
             return f"{prefix}不支持查询功能。"
         if position:
             if float(position) <= 0:
                 return f"{prefix}已关闭。"
-            if angle:
-                return f"{prefix}已打开{position}%，角度{angle}°。"
+            if tilt:
+                return f"{prefix}已打开{position}%，倾斜角度{tilt}%。"
             return f"{prefix}已打开{position}%。"
         state = "已打开" if self._on(target) else "已关闭"
-        return f"{prefix}{state}，角度{angle}°。"
+        return f"{prefix}{state}，倾斜角度{tilt}%。"
 
     def _climate_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
@@ -2135,6 +2172,8 @@ class VoiceParser:
         temp = self._number_text(target, "targetTemp")
         mode = self._value_text(target, "mode")
         speed = self._value_text(target, "speed")
+        swing_angle = self._number_text(target, "swingAngle")
+        swing_mode = self._value_text(target, "swingMode")
         parts: list[str] = []
         if temp:
             parts.append(f"温度{temp}℃")
@@ -2142,6 +2181,10 @@ class VoiceParser:
             parts.append(f"模式为{mode}")
         if speed:
             parts.append(f"风速为{speed}")
+        if swing_angle:
+            parts.append(f"摆风角度{swing_angle}°")
+        elif swing_mode:
+            parts.append(f"摆风为{swing_mode}")
         if not parts:
             return f"{prefix}已打开。"
         return prefix + "、".join(parts) + "。"
@@ -2225,6 +2268,9 @@ class VoiceParser:
     ) -> list[str]:
         explicit = slots.function
         if explicit:
+            explicit = normalize_function(explicit, capability.domain)
+            if explicit == "angle":
+                return []
             if capability.supports(explicit):
                 return [explicit]
             if explicit in ("coolWhite", "warmWhite") and capability.supports("colorTemp"):
@@ -2236,7 +2282,14 @@ class VoiceParser:
                 candidates = _value_candidates(slots.value)
             else:
                 candidates = list(DEFAULT_FUNCTIONS.get(slots.op, ()))
-        supported = [name for name in candidates if capability.supports(name)]
+        candidates = [
+            normalize_function(name, capability.domain) for name in candidates
+        ]
+        supported = [
+            name
+            for name in candidates
+            if name != "angle" and capability.supports(name)
+        ]
         if not supported and slots.op == "state" and capability.supports("status"):
             supported = ["status"]
         if not supported and slots.kind == "query":
@@ -2592,7 +2645,7 @@ def _value_candidates(value: float) -> list[str]:
     if value < 0:
         return ["targetTemp"]
     if value <= 100:
-        return ["brightness", "position", "volume", "angle", "targetHumidity", "targetTemp"]
+        return ["brightness", "position", "volume", "tilt", "swingAngle", "targetHumidity", "targetTemp"]
     if value < 2000:
         return ["targetTemp", "colorTemp"]
     return ["colorTemp"]

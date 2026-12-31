@@ -420,9 +420,9 @@ def test_extreme_ambiguity_lists_function_options(floor_env) -> None:
     result = parse(parser, resolver, "客厅窗帘调到最大", states=states)
     assert result is not None
     assert result.status == "clarify"
-    assert set(result.slots.function_options) == {"angle", "position"}
+    assert set(result.slots.function_options) == {"tilt", "position"}
     assert "请选择" in result.reply
-    assert "角度" in result.reply and "行程" in result.reply
+    assert "倾斜角度" in result.reply and "行程" in result.reply
 
 
 def test_build_with_function_resumes_after_clarify(floor_env) -> None:
@@ -438,9 +438,81 @@ def test_build_with_function_resumes_after_clarify(floor_env) -> None:
     }
     first = parse(parser, resolver, "客厅窗帘调到最大", states=states)
     assert first is not None and first.status == "clarify"
-    resumed = parser.build_with_function(first.slots, "angle", states=states)
-    assert resumed.status == "ok"
+    # 旧 angle 兼容：cover 域映射 tilt
+    resumed = parser.build_with_function(copy.deepcopy(first.slots), "angle", states=states)
+    assert resumed is not None and resumed.status == "ok"
+    assert resumed.actions[0]["service"] == "set_cover_tilt_position"
     assert resumed.actions[0]["data"]["tilt_position"] == 100
+
+
+def _tilt_states() -> dict:
+    states = copy.deepcopy(STATES)
+    states["cover.living_curtain"]["attributes"]["current_tilt_position"] = 40
+    return states
+
+
+def test_tilt_phrases_use_percent(parser, resolver) -> None:
+    """angle 拆分：百叶倾斜 tilt（%）走 set_cover_tilt_position。"""
+    for phrase in ("客厅窗帘倾斜角度调到50%", "客厅窗帘百叶角度调到50%", "客厅窗帘倾斜调到50"):
+        result = parse(parser, resolver, phrase, states=_tilt_states())
+        assert result is not None and result.status == "ok", phrase
+        assert result.slots.function == "tilt", phrase
+        assert result.actions[0]["service"] == "set_cover_tilt_position", phrase
+        assert result.actions[0]["data"]["tilt_position"] == 50, phrase
+    query = parse(parser, resolver, "客厅窗帘现在开多少", states=_tilt_states())
+    assert query is not None and "倾斜角度40%" in query.reply
+
+
+def test_swing_angle_numeric_modes(parser, resolver) -> None:
+    """空调摆风角度 swingAngle（°）：厂商数值型 swing_modes 经 set_swing_mode 写档。"""
+    states = copy.deepcopy(STATES)
+    states["climate.living_ac"]["attributes"].update(
+        {"swing_mode": "45", "swing_modes": ["0", "30", "45", "60", "90"]}
+    )
+    for phrase, expected in (("客厅空调摆风角度调到60度", "60"), ("客厅空调摇头角度调到30度", "30")):
+        result = parse(parser, resolver, phrase, states=states)
+        assert result is not None and result.status == "ok", phrase
+        assert result.slots.function == "swingAngle", phrase
+        assert result.actions[0]["service"] == "set_swing_mode", phrase
+        assert result.actions[0]["data"]["swing_mode"] == expected, phrase
+
+
+def test_swing_mode_enum(parser, resolver) -> None:
+    """标准 swing_mode 枚举走 swingMode；无角度服务时数值摆风落慢路径。"""
+    states = copy.deepcopy(STATES)
+    states["climate.living_ac"]["attributes"].update(
+        {"swing_mode": "off", "swing_modes": ["off", "vertical", "horizontal", "both"]}
+    )
+    for phrase, expected in (("客厅空调上下摆风", "vertical"), ("客厅空调左右摆风", "horizontal")):
+        result = parse(parser, resolver, phrase, states=states)
+        assert result is not None and result.status == "ok", phrase
+        assert result.slots.function == "swingMode", phrase
+        assert result.actions[0]["data"]["swing_mode"] == expected, phrase
+    # 只有枚举摆风、无标准角度服务：数值角度不编造服务，落慢路径
+    assert parse(parser, resolver, "客厅空调摆风角度调到60度", states=states) is None
+
+
+def test_swing_angle_readonly_vendor_attr_falls_to_slow(parser, resolver) -> None:
+    states = copy.deepcopy(STATES)
+    states["climate.living_ac"]["attributes"]["swing_angle"] = 45
+    assert parse(parser, resolver, "客厅空调摆风角度调到60度", states=states) is None
+
+
+def test_bare_angle_and_wrong_domain_not_executed(parser, resolver) -> None:
+    """裸「角度」歧义落慢路径；跨域说法不误执行。"""
+    states = _tilt_states()
+    states["climate.living_ac"]["attributes"].update(
+        {"swing_mode": "45", "swing_modes": ["0", "30", "45", "60", "90"]}
+    )
+    for phrase in (
+        "客厅窗帘角度调到50%",
+        "客厅空调角度调到60度",
+        "客厅灯角度调到50%",
+        "客厅窗帘摆风角度调到60度",
+    ):
+        assert parse(parser, resolver, phrase, states=states) is None, phrase
+    result = parse(parser, resolver, "客厅空调倾斜角度调到50%", states=states)
+    assert result is None or result.status != "ok"
 
 
 def test_custom_group_list_overrides_inference(floor_env) -> None:

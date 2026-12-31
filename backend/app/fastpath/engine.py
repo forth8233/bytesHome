@@ -523,6 +523,8 @@ class FastPathEngine:
                 voice_result = self._voice.build_with_function(
                     pending["slots"], chosen, states=states
                 )
+                if voice_result is None:
+                    return None  # 无法判定/无标准服务，落慢路径
                 return self._finish(
                     await self._handle_voice(
                         member, voice_result, states, settings, key
@@ -535,6 +537,8 @@ class FastPathEngine:
                     voice_result = self._voice.build_for_target(
                         pending["slots"], selected, states=states
                     )
+                    if voice_result is None:
+                        return None
                     return self._finish(
                         await self._handle_voice(
                             member, voice_result, states, settings, key
