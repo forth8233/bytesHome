@@ -242,7 +242,7 @@ def test_old_course_lexicon_maps_to_position():
     assert split_functions("brightness,course,volume") == (
         "brightness",
         "position",
-        "volume",
+        "volumeLevel",
     )
     entries = parse_row(["功能名称", "行程", None, "course", None, 1])
     assert entries[0].canonical == "position"
@@ -301,3 +301,75 @@ def test_identifier_audit_renames_and_legacy_aliases():
     assert sensor.device_type == "securitySensor"
     assert sensor.supports("faultCode")
     assert sensor.supports("fault")
+
+
+def test_identifier_four_groups_renames_and_legacy_aliases():
+    # 2026-12-31 四组调整：atomize/内部名对齐/设备类别/厂商枚举，旧名导入兼容。
+    from app.fastpath.capabilities import (
+        DEVICE_CATEGORIES,
+        build_capability,
+        device_type_for,
+        normalize_device_type,
+        normalize_function,
+    )
+    from app.fastpath.voice_lexicon import parse_row, split_functions
+
+    # 1) atomize→mistLevel
+    assert split_functions("atomize") == ("mistLevel",)
+    assert normalize_function("atomize") == "mistLevel"
+    # 2) 内部名对齐 + 合并 + mode/speed 拆分
+    assert split_functions("temperature,colorTemp,volume,stop,systemSwitch") == (
+        "targetTemp", "colorTempKelvin", "volumeLevel", "playback", "status",
+    )
+    assert split_functions("speed") == ("fanSpeed", "fanMode", "presetMode")
+    assert split_functions("mode") == ("hvacMode", "fanMode", "presetMode")
+    assert parse_row(["功能名称", "风速", None, "speed", None, 1])[0].canonical == "fanSpeed"
+    assert parse_row(["功能名称", "模式", None, "mode", None, 1])[0].canonical == "hvacMode"
+    assert normalize_function("mode", "climate") == "hvacMode"
+    assert normalize_function("mode", "humidifier") == "presetMode"
+    assert normalize_function("speed", "climate") == "fanMode"
+    assert normalize_function("speed", "fan") == "fanSpeed"
+    climate = build_capability("climate.living", {"state": "cool", "attributes": {
+        "temperature": 26, "hvac_modes": ["cool", "heat", "fan_only"],
+        "fan_modes": ["low", "high"], "friendly_name": "客厅空调"}})
+    assert climate.device_type == "AC"  # 空调保留 AC（用户修正）
+    assert climate.spec("targetTemp").field == "temperature"
+    assert climate.spec("temperature") is climate.spec("targetTemp")
+    assert climate.spec("hvacMode").service == "set_hvac_mode"
+    assert climate.spec("mode") is climate.spec("hvacMode")
+    assert climate.spec("fanMode").service == "set_fan_mode"
+    assert climate.spec("speed") is climate.spec("fanMode")
+    fan = build_capability("fan.bedroom", {"state": "on", "attributes": {"preset_modes": ["low", "high"]}})
+    assert fan.spec("presetMode") is not None
+    assert fan.spec("speed") is fan.spec("presetMode")  # 旧 speed 回退
+    media = build_capability("media_player.living", {"state": "playing", "attributes": {"volume_level": 0.5}})
+    assert media.spec("volumeLevel").field == "volume_level"
+    assert media.spec("volume") is media.spec("volumeLevel")
+    assert media.spec("playback") is not None and "stop" not in media.functions
+    assert media.spec("stop") is media.spec("playback")
+    switch = build_capability("switch.plug", {"state": "on", "attributes": {}})
+    assert list(switch.functions) == ["status"]
+    assert switch.spec("systemSwitch") is switch.spec("status")
+    light = build_capability("light.living", {"state": "on", "attributes": {"color_temp_kelvin": 4000}})
+    assert light.spec("colorTempKelvin").field == "color_temp_kelvin"
+    assert light.spec("colorTemp") is light.spec("colorTempKelvin")
+    # 3) 设备类型/类别分层
+    assert parse_row(["设备类型", "智能锁", None, "smartLock", None, 1])[0].canonical == "lock"
+    assert parse_row(["设备类型", "窗帘", None, "curtain", None, 1])[0].canonical == "coverCurtain"
+    assert parse_row(["设备类型", "窗户", None, "window", None, 1])[0].canonical == "coverWindow"
+    assert parse_row(["设备类型", "空调", None, "AC", None, 1])[0].canonical == "AC"
+    assert normalize_device_type("cleaning") == "categoryCleaning"
+    assert "categoryCleaning" in DEVICE_CATEGORIES
+    assert device_type_for("cover.living", {"attributes": {"friendly_name": "客厅窗帘"}}) == "coverCurtain"
+    assert device_type_for("cover.win", {"attributes": {"friendly_name": "卧室窗户"}}) == "coverWindow"
+    assert device_type_for("lock.door", {"attributes": {}}) == "lock"
+    assert device_type_for("vacuum.robot", {"attributes": {}}) == "vacuum"
+    # 4) 厂商枚举
+    assert parse_row(["枚举值", "一档风", "fanSpeed", "speed1", None, 1])[0].canonical == "fanLevel1"
+    assert parse_row(["枚举值", "风速关", "fanSpeed", "speedOff", None, 1])[0].canonical == "fanLevelOff"
+    assert parse_row(["枚举值", "通风", "hvacMode", "vent", None, 1])[0].canonical == "fan_only"
+    assert parse_row(["枚举值", "节能", "presetMode", "energySaving", None, 1])[0].canonical == "eco"
+    assert parse_row(["枚举值", "有人存在", None, "presence", None, 1])[0].canonical == "occupied"
+    assert parse_row(["枚举值", "无人存在", None, "nobody", None, 1])[0].canonical == "unoccupied"
+    assert parse_row(["枚举值", "有人移动", None, "moving", None, 1])[0].canonical == "motion"
+    assert parse_row(["感受词", "有异味", None, "stale", None, 2])[0].canonical == "odor"

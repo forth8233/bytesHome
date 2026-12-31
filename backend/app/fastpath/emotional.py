@@ -29,7 +29,7 @@ _EMOTIONAL_WORDS: dict[str, tuple[str, ...]] = {
     ),
     "dry": ("太干", "好干", "有点干", "干燥", "好干燥", "干", "嗓子干"),
     "humid": ("太潮", "好潮", "好潮湿", "有点潮", "潮", "湿", "好湿", "潮气", "湿气", "潮乎乎"),
-    "stale": ("好臭", "有异味", "空气不好", "有股味道", "臭", "有味", "不新鲜"),
+    "odor": ("好臭", "有异味", "空气不好", "有股味道", "臭", "有味", "不新鲜"),
 }
 
 _NEGATIVE_WORDS = ("不要", "别", "取消", "不用", "停止开启")
@@ -72,7 +72,7 @@ _CURTAIN_KW = ("帘", "幕", "百叶")  # noqa: F841 - 名称兜底对照，供�
 
 @dataclass(frozen=True)
 class EmotionalFeeling:
-    kind: str  # cold / hot / stuffy / dim / bright / dry / humid / stale
+    kind: str  # cold / hot / stuffy / dim / bright / dry / humid / odor
     matched_word: str
     room: str = ""  # 明确说出的房间（客厅太亮了），空表示不指定房间
 
@@ -381,7 +381,7 @@ def build_emotional_actions(
                     "entity_id": ac[0].entity_id, "data": {"hvac_mode": "dry"},
                 })
 
-    elif kind == "stale":
+    elif kind == "odor":
         # 排气扇 > 空气净化器 > 新风
         exhaust = _resolve_domain_all(resolver, "fan", states, view_patterns, room=feeling.room)
         purifiers = _resolve_domain_all(resolver, "switch", states, view_patterns, room=feeling.room)

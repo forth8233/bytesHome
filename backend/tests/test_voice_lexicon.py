@@ -45,7 +45,7 @@ def test_parse_row_unit_normalizes_model() -> None:
     assert [entry.alias for entry in entries] == ["档", "档位", "风速档"]
     assert entries[0].canonical == "档"
     assert entries[0].unit == "档"
-    assert entries[0].functions == ("speed",)
+    assert entries[0].functions == ("fanSpeed", "fanMode", "presetMode")
 
 
 def test_parse_row_relative_value() -> None:
@@ -72,7 +72,7 @@ def test_parse_row_rejects_unknown_lexicon() -> None:
 @pytest.mark.skipif(not WORKBOOK.exists(), reason="voice lexicon workbook missing")
 def test_parse_real_workbook() -> None:
     parsed = parse_workbook(WORKBOOK)
-    assert parsed.total_rows == 39027  # 更新版词库 20261231（原版 38917 + 新增 103 + angle拆分摆风 7）
+    assert parsed.total_rows == 39031  # 更新版词库 20261231（原版 38917 + 新增 103 + angle拆分摆风 7 + 四组调整功能名 4）
     assert parsed.error_count == 0
     assert set(parsed.source_rows) == set(LEXICONS)
     assert parsed.source_rows["increase"] == 12636
@@ -84,7 +84,7 @@ def test_parse_real_workbook() -> None:
     assert parsed.source_rows["negation"] == 12
     assert parsed.source_rows["time"] == 34
     assert parsed.source_rows["feeling"] == 8
-    assert len(parsed.entries) == 128266
+    assert len(parsed.entries) == 128274
 
     def base(lexicon: str) -> list:
         return [
@@ -105,7 +105,7 @@ def test_parse_real_workbook() -> None:
     assert units["档"][0] == "档"
     assert units["度"] == ("°", ("targetTemp", "swingAngle"))  # angle拆分后度只配摆风角度
     assert "tilt" in units["%"][1]  # 百分比配百叶倾斜
-    assert units["K值"] == ("K", ("colorTemp",))
+    assert units["K值"] == ("K", ("colorTempKelvin",))
 
 
 def test_seed_entries() -> None:

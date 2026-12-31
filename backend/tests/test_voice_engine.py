@@ -287,7 +287,7 @@ async def test_voice_directory_lists_live_entities(env) -> None:
     assert by_id["light.living"]["device_type"] == "light"
     assert by_id["light.living"]["area_id"] == "living"
     assert by_id["climate.living"]["device_type"] == "AC"
-    assert by_id["cover.living"]["device_type"] == "curtain"
+    assert by_id["cover.living"]["device_type"] == "coverCurtain"
     assert "sensor.living_temp" not in by_id
 
 

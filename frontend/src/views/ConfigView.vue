@@ -225,16 +225,16 @@ const VOICE_DEVICE_TYPES = {
   AC: '空调',
   heating: '地暖',
   freshAir: '新风',
-  curtain: '窗帘',
+  coverCurtain: '窗帘',
   window: '窗户',
   media: '多媒体',
   tv: '电视',
   humidifier: '加湿器',
   dehumidifier: '除湿机',
   airPurifier: '空气净化器',
-  smartLock: '智能锁',
+  lock: '智能锁',
   switch: '开关模块',
-  cleaning: '清洁设备',
+  vacuum: '扫地机器人',
   envSensor: '环境传感',
   secuSensor: '安防传感',
   fireSensor: '消防传感',
@@ -3861,7 +3861,7 @@ onMounted(loadAll)
         <n-form-item label="推断功能（逗号分隔）">
           <n-input
             v-model:value="voiceEntryForm.functionsText"
-            placeholder="brightness, colorTemp"
+            placeholder="brightness, colorTempKelvin"
           />
         </n-form-item>
         <div class="form-grid">
@@ -3899,7 +3899,7 @@ onMounted(loadAll)
           />
         </n-form-item>
         <n-form-item label="设备类型（留空自动识别）">
-          <n-input v-model:value="voiceProfileForm.device_type" placeholder="light / AC / curtain" />
+          <n-input v-model:value="voiceProfileForm.device_type" placeholder="light / AC / coverCurtain" />
         </n-form-item>
         <n-form-item label="功能覆盖（JSON）">
           <n-input

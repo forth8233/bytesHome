@@ -5,13 +5,13 @@ from typing import Any
 
 DEFAULT_STEPS = {
     "brightness": 10.0,
-    "colorTemp": 500.0,
+    "colorTempKelvin": 500.0,
     "position": 10.0,
     "tilt": 10.0,
     "swingAngle": 10.0,
     "targetTemp": 1.0,
-    "volume": 10.0,
-    "speed": 1.0,
+    "volumeLevel": 10.0,
+    "fanSpeed": 1.0,
     "targetHumidity": 5.0,
 }
 
@@ -30,6 +30,13 @@ FUNCTION_ALIASES = {
     "warmTemp": "warmWhite",
     "upDown": "track",
     "fault": "faultCode",
+    # 2026-12-31 四组调整：内部名与 HA 名对齐、重复功能合并
+    "atomize": "mistLevel",
+    "temperature": "targetTemp",  # 目标温度正式名 targetTemp（用户修正），temperature 作兼容别名
+    "colorTemp": "colorTempKelvin",
+    "volume": "volumeLevel",
+    "stop": "playback",
+    "systemSwitch": "status",
 }
 
 # 旧设备类型名的兼容映射：缩写展开（secu/env）、音箱不是泛称 media、
@@ -39,6 +46,23 @@ DEVICE_TYPE_ALIASES = {
     "envSensor": "environmentSensor",
     "media": "speaker",
     "heating": "floorHeating",
+    # 2026-12-31：smartLock→lock（HA 域）、curtain/window→cover 子类、
+    # cleaning 类别与扫地机器人 vacuum 分层。AC 按用户要求保留，不改 climate。
+    "smartLock": "lock",
+    "curtain": "coverCurtain",
+    "window": "coverWindow",
+    "cleaning": "categoryCleaning",
+    "cooking": "categoryCooking",
+    "furniture": "categoryFurniture",
+    "bedding": "categoryBedding",
+}
+
+# 类别层（不是具体设备类型）：只做分组标注，不冒充可控设备。
+DEVICE_CATEGORIES = {
+    "categoryCleaning",
+    "categoryCooking",
+    "categoryFurniture",
+    "categoryBedding",
 }
 
 
@@ -53,15 +77,24 @@ def normalize_function(function: str, domain: str | None = None) -> str:
         if domain == "climate":
             return "swingAngle"
         return "angle"
+    if function == "mode":
+        # mode 一词三义已拆：climate 运行模式 hvacMode，其余预设 presetMode
+        return "hvacMode" if domain in (None, "climate", "water_heater") else "presetMode"
+    if function == "speed":
+        # speed 已拆：climate 风速档 fanMode，其余数值风速 fanSpeed
+        return "fanMode" if domain == "climate" else "fanSpeed"
     return FUNCTION_ALIASES.get(function, function)
 
 
 FUNCTION_LABELS = {
     "brightness": "亮度",
-    "colorTemp": "色温",
+    "colorTempKelvin": "色温",
     "color": "颜色",
-    "mode": "模式",
-    "speed": "风速",
+    "hvacMode": "运行模式",
+    "fanMode": "风速模式",
+    "presetMode": "预设模式",
+    "mistLevel": "雾化量",
+    "fanSpeed": "风速",
     "targetTemp": "温度",
     "coolWhite": "冷光",
     "warmWhite": "暖光",
@@ -71,16 +104,14 @@ FUNCTION_LABELS = {
     "swingAngle": "摆风角度",
     "swingMode": "摆风模式",
     "angle": "角度",
-    "volume": "音量",
+    "volumeLevel": "音量",
     "source": "音源",
     "playback": "播放控制",
     "track": "切歌",
     "mute": "静音",
-    "stop": "播放控制",
-    "status": "状态",
+        "status": "状态",
     "faultCode": "故障码",
     "value": "数值",
-    "systemSwitch": "系统开关",
 }
 
 DEVICE_TYPE_LABELS = {
@@ -88,34 +119,35 @@ DEVICE_TYPE_LABELS = {
     "AC": "空调",
     "floorHeating": "地暖",
     "freshAir": "新风",
-    "curtain": "窗帘",
-    "window": "窗户",
+    "coverCurtain": "窗帘",
+    "coverWindow": "窗户",
     "speaker": "音箱",
     "fan": "风扇",
     "tv": "电视",
     "humidifier": "加湿器",
     "dehumidifier": "除湿机",
     "airPurifier": "空气净化器",
-    "smartLock": "智能锁",
+    "lock": "智能锁",
     "switch": "开关",
-    "cleaning": "清洁设备",
+    "vacuum": "扫地机器人",
+    "categoryCleaning": "清洁类",
+    "categoryCooking": "厨电类",
+    "categoryFurniture": "家私类",
+    "categoryBedding": "寝具类",
     "environmentSensor": "环境传感",
     "securitySensor": "安防传感",
     "fireSensor": "消防传感",
-    "cooking": "厨电",
-    "furniture": "家私",
-    "bedding": "寝具",
 }
 
 DEVICE_TYPE_BY_DOMAIN = {
     "light": "light",
-    "cover": "curtain",
+    "cover": "coverCurtain",
     "media_player": "speaker",
     "fan": "fan",
     "humidifier": "humidifier",
-    "lock": "smartLock",
+    "lock": "lock",
     "switch": "switch",
-    "vacuum": "cleaning",
+    "vacuum": "vacuum",
     "scene": "scene",
     "script": "script",
     "automation": "automation",
@@ -215,10 +247,26 @@ class DeviceCapability:
     functions: dict[str, FunctionSpec]
 
     def spec(self, function: str) -> FunctionSpec | None:
-        return self.functions.get(normalize_function(function, self.domain))
+        spec = self.functions.get(normalize_function(function, self.domain))
+        if spec is not None:
+            return spec
+        # 旧名 speed/mode 拆分后的候选回退（如只有 presetMode 的风扇）；
+        # 新名同族互通：词库「风速」→fanSpeed，空调能力是 fanMode，反之亦然
+        legacy = {
+            "speed": ("fanSpeed", "fanMode", "presetMode"),
+            "fanSpeed": ("fanMode", "presetMode"),
+            "fanMode": ("fanSpeed", "presetMode"),
+            "mode": ("hvacMode", "fanMode", "presetMode"),
+            "hvacMode": ("presetMode",),
+            "presetMode": ("hvacMode", "fanMode"),
+        }.get(function, ())
+        for name in legacy:
+            if name in self.functions:
+                return self.functions[name]
+        return None
 
     def supports(self, function: str) -> bool:
-        return normalize_function(function, self.domain) in self.functions
+        return self.spec(function) is not None
 
     @property
     def controllable(self) -> bool:
@@ -331,7 +379,7 @@ def _light_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
         minimum = float(attributes.get("min_color_temp_kelvin") or 2000)
         maximum = float(attributes.get("max_color_temp_kelvin") or 6500)
         spec = _number(
-            "colorTemp",
+            "colorTempKelvin",
             "color_temp_kelvin",
             unit="K",
             minimum=minimum,
@@ -340,7 +388,7 @@ def _light_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
             field_name="color_temp_kelvin",
         )
         if spec is not None:
-            functions["colorTemp"] = spec
+            functions["colorTempKelvin"] = spec
     if modes & {"rgb", "rgbw", "rgbww", "hs", "xy"}:
         functions["color"] = FunctionSpec(
             name="color",
@@ -373,16 +421,16 @@ def _climate_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     if spec is not None and (attributes.get("temperature") is not None or attributes.get("hvac_modes")):
         functions["targetTemp"] = spec
     mode = _enum(
-        "mode",
+        "hvacMode",
         "hvac_mode",
         attributes.get("hvac_modes") or (),
         service="set_hvac_mode",
         field_name="hvac_mode",
     )
     if mode is not None:
-        functions["mode"] = mode
+        functions["hvacMode"] = mode
     speed = _enum(
-        "speed",
+        "fanMode",
         "fan_mode",
         attributes.get("fan_modes") or (),
         service="set_fan_mode",
@@ -390,7 +438,7 @@ def _climate_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
         unit="档",
     )
     if speed is not None:
-        functions["speed"] = speed
+        functions["fanMode"] = speed
     # 摆风：HA 标准只有 swing_mode 枚举（off/on/vertical/horizontal/both），
     # 无标准角度服务。厂商若把角度档位暴露为 swing_modes 数值字符串，
     # swingAngle 可经 set_swing_mode 写角度档；厂商角度属性（swing_angle 等）
@@ -478,7 +526,7 @@ def _media_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     functions: dict[str, FunctionSpec] = {"status": _status_spec("media_player")}
     if attributes.get("volume_level") is not None:
         volume = _number(
-            "volume",
+            "volumeLevel",
             "volume_level",
             unit="%",
             minimum=0,
@@ -489,7 +537,7 @@ def _media_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
             write_factor=0.01,
         )
         if volume is not None:
-            functions["volume"] = volume
+            functions["volumeLevel"] = volume
     source = _enum(
         "source",
         "source",
@@ -502,9 +550,6 @@ def _media_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     # 播放控制类动作没有状态字段可读，kind="action" 由语音层按枚举值映射服务
     functions["playback"] = FunctionSpec(
         name="playback", kind="action", values=("play", "pause", "stop")
-    )
-    functions["stop"] = FunctionSpec(
-        name="stop", kind="action", values=("pause", "stop")
     )
     functions["track"] = FunctionSpec(
         name="track", kind="action", values=("previous", "next")
@@ -520,7 +565,7 @@ def _fan_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     functions: dict[str, FunctionSpec] = {"status": _status_spec("fan")}
     if attributes.get("percentage") is not None:
         speed = _number(
-            "speed",
+            "fanSpeed",
             "percentage",
             unit="%",
             minimum=0,
@@ -530,10 +575,10 @@ def _fan_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
             field_name="percentage",
         )
         if speed is not None:
-            functions["speed"] = speed
+            functions["fanSpeed"] = speed
     else:
         preset = _enum(
-            "speed",
+            "presetMode",
             "preset_mode",
             attributes.get("preset_modes") or attributes.get("fan_modes") or (),
             service="set_preset_mode",
@@ -541,7 +586,7 @@ def _fan_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
             unit="档",
         )
         if preset is not None:
-            functions["speed"] = preset
+            functions["presetMode"] = preset
     return functions
 
 
@@ -562,22 +607,19 @@ def _humidifier_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
         if humidity is not None:
             functions["targetHumidity"] = humidity
     mode = _enum(
-        "mode",
+        "presetMode",
         "mode",
         attributes.get("available_modes") or (),
         service="set_mode",
         field_name="mode",
     )
     if mode is not None:
-        functions["mode"] = mode
+        functions["presetMode"] = mode
     return functions
 
 
 def _switch_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
-    return {
-        "status": _status_spec("switch"),
-        "systemSwitch": _status_spec("switch"),
-    }
+    return {"status": _status_spec("switch")}
 
 
 def _sensor_functions(state: dict[str, Any], domain: str) -> dict[str, FunctionSpec]:
@@ -624,8 +666,8 @@ def device_type_for(
         return "AC"
     if domain == "cover":
         if "帘" in label or "幕" in label or "百叶" in label:
-            return "curtain"
-        return "window" if "窗" in label else "curtain"
+            return "coverCurtain"
+        return "coverWindow" if "窗" in label else "coverCurtain"
     if domain == "media_player":
         return "tv" if "电视" in label or device_class == "tv" else "speaker"
     if domain == "humidifier":

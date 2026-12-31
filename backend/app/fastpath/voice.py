@@ -32,10 +32,10 @@ DOMAIN_TYPE_HINTS = {
     "暖气": "floorHeating",
     "新风": "freshAir",
     "换气": "freshAir",
-    "窗帘": "curtain",
-    "卷帘": "curtain",
-    "百叶窗": "curtain",
-    "窗户": "window",
+    "窗帘": "coverCurtain",
+    "卷帘": "coverCurtain",
+    "百叶窗": "coverCurtain",
+    "窗户": "coverWindow",
     "电视": "tv",
     "音箱": "speaker",
     "音响": "speaker",
@@ -45,23 +45,23 @@ DOMAIN_TYPE_HINTS = {
     "加湿器": "humidifier",
     "加湿": "humidifier",
     "除湿机": "dehumidifier",
-    "门锁": "smartLock",
-    "锁": "smartLock",
+    "门锁": "lock",
+    "锁": "lock",
     "插座": "switch",
     "开关": "switch",
-    "扫地机": "cleaning",
-    "扫地机器人": "cleaning",
+    "扫地机": "vacuum",
+    "扫地机器人": "vacuum",
 }
 
 DOMAIN_PREFERENCE = {
-    "light": ("brightness", "colorTemp", "color", "status"),
-    "climate": ("targetTemp", "mode", "speed", "swingMode", "swingAngle", "status"),
-    "water_heater": ("targetTemp", "mode", "status"),
+    "light": ("brightness", "colorTempKelvin", "color", "status"),
+    "climate": ("targetTemp", "hvacMode", "fanMode", "presetMode", "fanSpeed", "swingMode", "swingAngle", "status"),
+    "water_heater": ("targetTemp", "hvacMode", "presetMode", "status"),
     "cover": ("position", "tilt", "status"),
-    "media_player": ("volume", "source", "playback", "track", "mute", "stop", "status"),
-    "fan": ("speed", "mode", "status"),
-    "humidifier": ("targetHumidity", "mode", "status"),
-    "switch": ("systemSwitch", "status"),
+    "media_player": ("volumeLevel", "source", "playback", "track", "mute", "status"),
+    "fan": ("fanSpeed", "presetMode", "status"),
+    "humidifier": ("targetHumidity", "presetMode", "mistLevel", "status"),
+    "switch": ("status",),
     "lock": ("status",),
     "vacuum": ("status",),
 }
@@ -70,15 +70,17 @@ DEFAULT_FUNCTIONS = {
     "relative": (
         "brightness",
         "position",
-        "volume",
+        "volumeLevel",
         "targetTemp",
-        "speed",
+        "fanSpeed",
+        "fanMode",
+        "presetMode",
         "tilt",
         "swingAngle",
         "targetHumidity",
-        "colorTemp",
+        "colorTempKelvin",
     ),
-    "state": ("systemSwitch", "status"),
+    "state": ("status",),
     "query": ("status", "value", "faultCode"),
 }
 
@@ -86,9 +88,11 @@ MODE_SYNONYMS = {
     "cool": ("cool", "制冷"),
     "heat": ("heat", "制热"),
     "dry": ("dry", "dehumidify", "除湿"),
+    "fan_only": ("fan_only", "fan", "vent", "送风", "通风"),
     "vent": ("fan_only", "fan", "vent", "送风", "通风"),
     "auto": ("auto", "自动"),
     "sleep": ("sleep", "睡眠"),
+    "eco": ("eco", "energy_saving", "energysaving", "节能"),
     "energysaving": ("eco", "energy_saving", "节能"),
     "refreshing": ("refreshing", "清爽"),
     "freshair": ("fresh_air", "新风"),
@@ -106,6 +110,13 @@ SOURCE_SYNONYMS = {
 }
 
 SPEED_ALIASES = {
+    "fanleveloff": 0,
+    "fanlevel1": 1,
+    "fanlevel2": 2,
+    "fanlevel3": 3,
+    "fanlevel4": 4,
+    "fanlevel5": 5,
+    # 旧词库 speed1-5/speedOff 兼容
     "speedoff": 0,
     "speed1": 1,
     "speed2": 2,
@@ -127,11 +138,11 @@ SPEED_ENUM_FALLBACK = {
     "低风": ("low", "低风"),
     "弱风": ("low", "弱风"),
     "微风": ("low", "微风"),
-    "一档": ("speed1", "一档"),
-    "二档": ("speed2", "二档"),
-    "三档": ("speed3", "三档"),
-    "四档": ("speed4", "四档"),
-    "五档": ("speed5", "五档"),
+    "一档": ("fanLevel1", "一档"),
+    "二档": ("fanLevel2", "二档"),
+    "三档": ("fanLevel3", "三档"),
+    "四档": ("fanLevel4", "四档"),
+    "五档": ("fanLevel5", "五档"),
 }
 
 SPEED_LEVEL_SYNONYMS = {
@@ -330,14 +341,14 @@ QUERY_FUNCTION_HINTS = {
     "多暗": "brightness",
     "多热": "targetTemp",
     "多冷": "targetTemp",
-    "几档": "speed",
-    "什么模式": "mode",
+    "几档": "fanSpeed",
+    "什么模式": "hvacMode",
 }
 
 LITTLE_STEP_RATIO = 0.2
 LITTLE_ABSOLUTE = {
     "targetTemp": 0.5,
-    "speed": 1.0,
+    "fanSpeed": 1.0,
     "targetHumidity": 1.0,
 }
 
@@ -481,7 +492,7 @@ class VoiceLexicon:
             lexicon.functions.setdefault(normalize_voice(key), function)
         for key, (canonical, term) in SPEED_ENUM_FALLBACK.items():
             lexicon.enums.setdefault(
-                normalize_voice(key), (canonical, ("speed",), term)
+                normalize_voice(key), (canonical, ("fanSpeed", "fanMode", "presetMode"), term)
             )
         # “调暖些”“调亮点儿”里的“些/点儿”等同“一点”，词库只收了“一些/少些”一类组合
         for key in ("些", "点儿"):
@@ -1716,7 +1727,7 @@ class VoiceParser:
 
     def _relative_sign(self, function: str, slots: VoiceSlots) -> int:
         """色温与空调温度方向相反：调冷升高开尔文，调暖降低开尔文。"""
-        if function != "colorTemp":
+        if function != "colorTempKelvin":
             return slots.direction
         word = slots.direction_word
         if any(char in word for char in ("冷", "凉", "寒")):
@@ -1797,8 +1808,8 @@ class VoiceParser:
             "tilt",
             "swingAngle",
             "targetHumidity",
-            "volume",
-            "speed",
+            "volumeLevel",
+            "fanSpeed",
         ):
             raw = int(round(value))
             shown = float(raw)
@@ -1830,7 +1841,7 @@ class VoiceParser:
         slots: VoiceSlots,
     ) -> tuple[dict[str, Any] | None, float | None, None, str]:
         canonical = slots.enum or ""
-        if function in ("status", "systemSwitch"):
+        if function in ("status",):
             service = _status_service(canonical, target.domain)
             if service is None:
                 return None, None, None, ""
@@ -1941,7 +1952,7 @@ class VoiceParser:
             verb = _state_verb(slots.enum or "", slots.enum_term)
             noun = {"scene": "场景", "script": "脚本"}.get(target.domain, "自动化")
             return f"已{verb}{place}{target.name}{noun}。"
-        if slots.op == "state" and result.function in ("status", "systemSwitch"):
+        if slots.op == "state" and result.function in ("status",):
             verb = _state_verb(slots.enum or "", slots.enum_term)
             return f"已{verb}{place}{target.name}。"
         if slots.op == "state":
@@ -1967,7 +1978,7 @@ class VoiceParser:
         type_label = _type_label(slots.device_type)
         done = len(result.actions)
         total = len(result.targets)
-        if slots.op == "state" and result.function in ("status", "systemSwitch"):
+        if slots.op == "state" and result.function in ("status",):
             verb = _state_verb(slots.enum or "", slots.enum_term)
             if done >= total:
                 return f"已{verb}{place}所有{type_label}。"
@@ -2047,7 +2058,7 @@ class VoiceParser:
         names = {spec.name for _, spec in specs}
         if len(specs) == 1:
             reply = self._single_query_reply(*specs[0])
-        elif len(names) == 1 and next(iter(names)) in ("status", "systemSwitch"):
+        elif len(names) == 1 and next(iter(names)) in ("status",):
             reply = self._group_query_reply(specs, slots)
         else:
             reply = (
@@ -2071,14 +2082,14 @@ class VoiceParser:
     def _single_query_reply(self, target: VoiceEntity, spec: FunctionSpec) -> str:
         place = _place(target)
         prefix = f"查询到：{place}的{target.name}" if place else f"查询到：{target.name}"
-        if spec.name not in ("status", "systemSwitch", "value", "faultCode"):
+        if spec.name not in ("status", "value", "faultCode"):
             label = FUNCTION_LABELS.get(spec.name, spec.name)
             value = self._value_text(target, spec.name)
             if not value:
                 return f"{prefix}{label}暂时读取不到。"
             return f"{prefix}{label}为{value}{spec.unit}。"
         dtype = target.capability.device_type
-        if dtype in ("curtain", "window"):
+        if dtype in ("coverCurtain", "coverWindow"):
             return self._cover_query_reply(target, prefix)
         if dtype == "light":
             return self._light_query_reply(target, prefix)
@@ -2142,7 +2153,7 @@ class VoiceParser:
         brightness = self._number_text(target, "brightness")
         if brightness:
             parts.append(f"亮度{brightness}%")
-        color_temp = self._number_text(target, "colorTemp")
+        color_temp = self._number_text(target, "colorTempKelvin")
         if color_temp:
             parts.append(f"色温{color_temp}K")
         rgb = self._rgb_text(target)
@@ -2170,8 +2181,8 @@ class VoiceParser:
         if not self._on(target):
             return f"{prefix}已关闭。"
         temp = self._number_text(target, "targetTemp")
-        mode = self._value_text(target, "mode")
-        speed = self._value_text(target, "speed")
+        mode = self._value_text(target, "hvacMode") or self._value_text(target, "presetMode")
+        speed = self._value_text(target, "fanMode") or self._value_text(target, "fanSpeed") or self._value_text(target, "presetMode")
         swing_angle = self._number_text(target, "swingAngle")
         swing_mode = self._value_text(target, "swingMode")
         parts: list[str] = []
@@ -2200,17 +2211,17 @@ class VoiceParser:
     def _air_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
             return f"{prefix}已关闭。"
-        speed = self._value_text(target, "speed")
+        speed = self._value_text(target, "fanMode") or self._value_text(target, "fanSpeed") or self._value_text(target, "presetMode")
         if not speed:
             return f"{prefix}已打开。"
-        spec = target.capability.spec("speed")
+        spec = target.capability.spec("fanMode") or target.capability.spec("fanSpeed") or target.capability.spec("presetMode")
         unit = spec.unit if spec is not None else ""
         return f"{prefix}风速为{speed}{unit}。"
 
     def _media_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
             return f"{prefix}已关闭。"
-        volume = self._number_text(target, "volume")
+        volume = self._number_text(target, "volumeLevel")
         source = self._value_text(target, "source")
         parts: list[str] = []
         if volume:
@@ -2273,8 +2284,8 @@ class VoiceParser:
                 return []
             if capability.supports(explicit):
                 return [explicit]
-            if explicit in ("coolWhite", "warmWhite") and capability.supports("colorTemp"):
-                return ["colorTemp"]
+            if explicit in ("coolWhite", "warmWhite") and capability.supports("colorTempKelvin"):
+                return ["colorTempKelvin"]
             return []
         candidates = list(dict.fromkeys(slots.candidates))
         if not candidates:
@@ -2645,10 +2656,10 @@ def _value_candidates(value: float) -> list[str]:
     if value < 0:
         return ["targetTemp"]
     if value <= 100:
-        return ["brightness", "position", "volume", "tilt", "swingAngle", "targetHumidity", "targetTemp"]
+        return ["brightness", "position", "volumeLevel", "tilt", "swingAngle", "targetHumidity", "targetTemp"]
     if value < 2000:
-        return ["targetTemp", "colorTemp"]
-    return ["colorTemp"]
+        return ["targetTemp", "colorTempKelvin"]
+    return ["colorTempKelvin"]
 
 
 def _status_service(state: str, domain: str) -> str | None:

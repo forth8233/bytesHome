@@ -124,6 +124,15 @@ _FUNCTION_ALIASES = {
     "warmTemp": "warmWhite",
     "upDown": "track",
     "fault": "faultCode",
+    "atomize": "mistLevel",
+    "temperature": "targetTemp",
+    "colorTemp": "colorTempKelvin",
+    "volume": "volumeLevel",
+    "stop": "playback",
+    "systemSwitch": "status",
+    # speed/mode 拆分：旧词库单候选展开为多候选，运行时按设备支持判定
+    "speed": "fanSpeed,fanMode,presetMode",
+    "mode": "hvacMode,fanMode,presetMode",
 }
 
 # 旧设备类型名：缩写展开、音箱 media→speaker、地暖 heating→floorHeating。
@@ -132,6 +141,13 @@ _DEVICE_TYPE_ALIASES = {
     "envSensor": "environmentSensor",
     "media": "speaker",
     "heating": "floorHeating",
+    "smartLock": "lock",
+    "curtain": "coverCurtain",
+    "window": "coverWindow",
+    "cleaning": "categoryCleaning",
+    "cooking": "categoryCooking",
+    "furniture": "categoryFurniture",
+    "bedding": "categoryBedding",
 }
 
 # 旧枚举值：缩写/词性不准的展开为 HA 常用值或准确名词。
@@ -145,6 +161,17 @@ _ENUM_ALIASES = {
     "inHome": "home",
     "awayHome": "away",
     "netMusic": "networkMusic",
+    "speed1": "fanLevel1",
+    "speed2": "fanLevel2",
+    "speed3": "fanLevel3",
+    "speed4": "fanLevel4",
+    "speed5": "fanLevel5",
+    "speedOff": "fanLevelOff",
+    "vent": "fan_only",
+    "energySaving": "eco",
+    "presence": "occupied",
+    "nobody": "unoccupied",
+    "moving": "motion",
 }
 
 
@@ -152,11 +179,16 @@ def split_functions(value: Any) -> tuple[str, ...]:
     text = cell_text(value)
     if not text:
         return ()
-    return tuple(
-        _FUNCTION_ALIASES.get(item.strip(), item.strip())
-        for item in _FUNCTION_SPLIT.split(text)
-        if item.strip()
-    )
+    result: list[str] = []
+    for item in _FUNCTION_SPLIT.split(text):
+        item = item.strip()
+        if not item:
+            continue
+        # speed/mode 旧名展开为多候选
+        for expanded in _FUNCTION_ALIASES.get(item, item).split(","):
+            if expanded not in result:
+                result.append(expanded)
+    return tuple(result)
 
 
 def _canonical(
@@ -167,6 +199,10 @@ def _canonical(
     if lexicon in ("areaName", "sceneName", "deviceName"):
         return term
     if lexicon == "function":
+        # 功能名称是单值：speed→fanSpeed、mode→hvacMode（多候选只用于推断功能列）
+        single = {"speed": "fanSpeed", "mode": "hvacMode"}
+        if identifier in single:
+            return single[identifier]
         return _FUNCTION_ALIASES.get(identifier, identifier) or term
     if lexicon == "deviceType":
         return _DEVICE_TYPE_ALIASES.get(identifier, identifier) or term
@@ -187,7 +223,7 @@ def _canonical(
     if lexicon == "query":
         return "query"
     if lexicon in ("negation", "time", "feeling"):
-        return identifier or term
+        return {"stale": "odor"}.get(identifier, identifier) or term
     return term
 
 
