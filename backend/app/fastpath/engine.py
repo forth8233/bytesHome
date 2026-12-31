@@ -32,7 +32,7 @@ from app.fastpath.emotional import (
     match_emotional,
 )
 from app.fastpath.asr import correct as asr_correct
-from app.fastpath.context import ContextStore, ShortContext, resolve_reference
+from app.fastpath.context import ContextStore, ShortContext, reference_verb, resolve_reference
 from app.fastpath.disambiguation import confidence_for, rank_candidates
 from app.fastpath.expand import AggregateQuery, detect_aggregate, is_inert_clause, split_clauses
 from app.fastpath.grammar import (
@@ -386,17 +386,22 @@ class FastPathEngine:
     ) -> RouteResult | None:
         self._ensure_learning()
         original = text
+        rewritten_ctx: ShortContext | None = None
         if not text.strip().startswith("/"):
             known = {a.alias for a in self._aliases} | {a.display_name for a in self._aliases}
             corrected, applied = asr_correct(text, known or None)
             if applied:
                 self._counters["asr_corrected"] += 1
                 text = corrected
-            ctx = self._context.get(member.id, session_id or 0)
+            # 会话内优先；新建对话/渠道切换导致 session 变化时，同成员回退最近一条。
+            ctx = self._context.get(member.id, session_id or 0) or (
+                self._context.get_member_latest(member.id)
+            )
             if ctx is not None:
                 rewritten = resolve_reference(text, ctx)
                 if rewritten:
                     self._counters["context_resolved"] += 1
+                    rewritten_ctx = ctx
                     text = rewritten
             # 已确认候选规则：精确说法命中才执行，仍过 ActionGuard
             if self._candidate_store is not None:
@@ -418,6 +423,12 @@ class FastPathEngine:
         result = await self._route_inner(
             member, text, session_id, channel=channel, channel_ref=channel_ref
         )
+        if result is None and rewritten_ctx is not None:
+            # 改写文本（实体名）解析失败时，按上下文 entity_id 直达执行简单
+            # 开关指代句，不依赖别名/显示名能否被文法重新解析。
+            result = await self._execute_reference(
+                member, original, rewritten_ctx, session_id
+            )
         if result is None:
             if self._miss_store is not None:
                 reason = (
@@ -427,29 +438,12 @@ class FastPathEngine:
                 self._miss_store.record(original, reason, member_id=member.id)
         else:
             if result.status == "executed" and result.actions:
-                first = result.actions[0]
-                entity_id = str(first.get("entity_id") or "")
+                entity_id = str(result.actions[0].get("entity_id") or "")
                 if entity_id:
                     self._usage[entity_id] += 1
-                    # 最近操作房间：全部动作同属一个房间才记，跨房间组合不猜
-                    areas = {
-                        area
-                        for area in (
-                            self._entity_area(str(action.get("entity_id") or ""))
-                            for action in result.actions
-                        )
-                        if area
-                    }
-                    area_id = areas.pop() if len(areas) == 1 else None
-                    self._context.remember(ShortContext(
-                        member_id=member.id, session_id=session_id or 0,
-                        entity_id=entity_id,
-                        entity_name=self._name_of(entity_id),
-                        domain=str(first.get("domain") or ""),
-                        area_id=area_id,
-                        area_name=self._area_name(area_id) if area_id else None,
-                        last_action=dict(first),
-                    ))
+                self._remember_context(
+                    (member.id, session_id or 0), result.actions
+                )
             if not result.confidence:
                 result.confidence = confidence_for(
                     matched="exact" if result.status == "executed" else "alias",
@@ -460,6 +454,102 @@ class FastPathEngine:
         if self._counter_store is not None:
             self._counter_store.save(dict(self._counters), dict(self._fallback_reasons))
         return result
+
+    def _remember_context(
+        self,
+        key: tuple[int, int],
+        actions: list[dict[str, Any]],
+        entities: list[EntityRef] | None = None,
+    ) -> None:
+        """执行成功后记短时上下文，供「关掉它/关闭刚才那个」指代承接。
+
+        在 _execute 中央调用，覆盖语音/文法/组合/候选等全部执行入口；
+        已达目标状态（actions 未真正下发）时由调用方显式补记。
+        """
+        if not actions:
+            return
+        first = actions[0]
+        entity_id = first.get("entity_id")
+        if not isinstance(entity_id, str) or not entity_id:
+            return
+        # 最近操作房间：全部动作同属一个房间才记，跨房间组合不猜
+        areas = {
+            area
+            for area in (
+                self._entity_area(str(action.get("entity_id") or ""))
+                for action in actions
+            )
+            if area
+        }
+        area_id = areas.pop() if len(areas) == 1 else None
+        name = self._name_of(entity_id)
+        for ref in entities or []:
+            if ref.entity_id == entity_id and ref.name:
+                name = ref.name
+                break
+        self._context.remember(ShortContext(
+            member_id=key[0], session_id=key[1],
+            entity_id=entity_id,
+            entity_name=name,
+            domain=str(first.get("domain") or entity_id.split(".")[0]),
+            area_id=area_id,
+            area_name=self._area_name(area_id) if area_id else None,
+            last_action=dict(first),
+        ))
+
+    _REFERENCE_SERVICES = {
+        # verb 类别 -> domain -> service；安防域（lock/alarm/camera）不在此直达。
+        "on": {
+            "light": "turn_on", "switch": "turn_on", "fan": "turn_on",
+            "climate": "turn_on", "media_player": "turn_on",
+            "humidifier": "turn_on", "vacuum": "start", "cover": "open_cover",
+        },
+        "off": {
+            "light": "turn_off", "switch": "turn_off", "fan": "turn_off",
+            "climate": "turn_off", "media_player": "turn_off",
+            "humidifier": "turn_off", "vacuum": "return_to_base",
+            "cover": "close_cover",
+        },
+    }
+    _REFERENCE_ON_VERBS = ("打开", "开启", "启动", "拉开", "开")
+    _REFERENCE_OFF_VERBS = ("关掉", "关闭", "关上", "熄灭", "关")
+
+    async def _execute_reference(
+        self, member, text: str, ctx: ShortContext, session_id: int | None
+    ) -> RouteResult | None:
+        """简单开关指代句按 ctx.entity_id 直达执行（改写解析失败的兜底）。"""
+        verb = reference_verb(text)
+        if verb is None or not ctx.entity_id:
+            return None
+        if detect_negation(text, self._lexicon_words("negation_words")) is not None:
+            return None
+        category = (
+            "on" if verb in self._REFERENCE_ON_VERBS
+            else "off" if verb in self._REFERENCE_OFF_VERBS
+            else None
+        )
+        domain = ctx.domain or ctx.entity_id.split(".")[0]
+        service = self._REFERENCE_SERVICES.get(category or "", {}).get(domain)
+        if not service:
+            return None
+        actions = [{
+            "domain": domain, "service": service,
+            "entity_id": ctx.entity_id, "data": {},
+        }]
+        guard = await self._guard.check(
+            actions, member=member, source="chat_fast_path_context"
+        )
+        if not guard.passed or guard.requires_confirm:
+            return None
+        self._counters["context_direct"] += 1
+        intent = ParsedIntent(kind="control", original=text)
+        entities = [EntityRef(
+            entity_id=ctx.entity_id, name=ctx.entity_name,
+            area_id=ctx.area_id, domain=domain, can_control=True,
+        )]
+        return await self._execute(
+            member, intent, guard.actions, (member.id, session_id or 0), entities
+        )
 
     async def _route_inner(
         self,
@@ -2399,6 +2489,8 @@ class FastPathEngine:
         ):
             names = "、".join(item.name for item in result.targets[:3])
             suffix = "等设备" if len(result.targets) > 3 else ""
+            # 已达目标状态也要记上下文，否则下一句「关掉它」接不上。
+            self._remember_context(key, result.actions, self._voice_refs(result, result.actions))
             return RouteResult(
                 status="executed", reply=f"{names}{suffix}本来就是这个状态。"
             )
@@ -2679,6 +2771,7 @@ class FastPathEngine:
                 if action.get("entity_id")
             ]
         self._remember(key, intent, entities)
+        self._remember_context(key, actions, entities)
         return RouteResult(
             status="executed",
             reply=reply or self._success_reply(intent, actions, entities),

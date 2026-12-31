@@ -3,7 +3,7 @@
 import pytest
 
 from app.fastpath.asr import AMBIGUOUS, CORRECTIONS, correct
-from app.fastpath.context import ContextStore, ShortContext, resolve_reference
+from app.fastpath.context import ContextStore, ShortContext, reference_verb, resolve_reference
 
 
 def make_ctx(**overrides) -> ShortContext:
@@ -169,6 +169,60 @@ def test_resolve_reference_expired_context_with_now():
     ctx = make_ctx()
     assert resolve_reference("把它关掉", ctx, now=1299.0) == "关掉客厅空调"
     assert resolve_reference("把它关掉", ctx, now=1300.0) is None
+
+
+# 实测回归（2026-12-31）：打开筒灯后「关上一个/关掉它/关闭刚才那个」全落慢路径。
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("关上一个", "关掉客厅空调"),
+        ("关掉上一个", "关掉客厅空调"),
+        ("关闭上一个", "关闭客厅空调"),
+        ("打开上一个", "打开客厅空调"),
+        ("关上个", "关掉客厅空调"),
+        ("关闭刚才的", "关闭客厅空调"),
+        ("关刚才的", "关掉客厅空调"),
+        ("关闭刚才那个", "关闭客厅空调"),
+        ("关掉它", "关掉客厅空调"),
+        ("把上一个关掉", "关掉客厅空调"),
+        ("上一个关掉", "关掉客厅空调"),
+        ("刚才的关掉", "关掉客厅空调"),
+    ],
+)
+def test_resolve_reference_real_world_variants(text, expected):
+    assert resolve_reference(text, make_ctx()) == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("关上一个", "关掉"),
+        ("关掉它", "关掉"),
+        ("关闭刚才那个", "关闭"),
+        ("关闭刚才的", "关闭"),
+        ("把它关掉", "关掉"),
+        ("打开上一个", "打开"),
+        ("别关它", None),
+        ("再调高一点", None),
+        ("把它调到26度", None),
+    ],
+)
+def test_reference_verb(text, expected):
+    assert reference_verb(text) == expected
+
+
+def test_context_member_latest_cross_session():
+    store = ContextStore()
+    store.remember(make_ctx(session_id="session-1", entity_name="客厅空调"))
+    store.remember(
+        make_ctx(session_id="session-2", entity_name="卧室灯", updated_at=1100.0)
+    )
+    store.remember(make_ctx(member_id="member-b", entity_name="书房空调", updated_at=1200.0))
+    latest = store.get_member_latest("member-a", now=1250.0)
+    assert latest is not None and latest.entity_name == "卧室灯"
+    # 过期不回退、跨成员不可见
+    assert store.get_member_latest("member-a", now=2000.0) is None
+    assert store.get_member_latest("member-c", now=1250.0) is None
 
 
 # ---------- ASR correct ----------

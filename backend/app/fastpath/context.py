@@ -21,8 +21,21 @@ from dataclasses import dataclass, field, replace
 
 DEFAULT_TTL_SECONDS = 300.0
 
-# 指代词，长词优先匹配（刚才那个 > 那个）。
-PRONOUNS = ("刚才的那个", "刚才的这个", "刚才那个", "刚才这个", "这个", "那个", "它")
+# 指代词，长词优先匹配（刚才那个 > 那个）。「上一个/刚才的」是实测高频说法
+# （关上一个/关闭刚才的），必须覆盖，否则整句落慢路径。
+PRONOUNS = (
+    "刚才的那个",
+    "刚才的这个",
+    "刚才那个",
+    "刚才这个",
+    "上一个",
+    "前一个",
+    "刚才的",
+    "这个",
+    "那个",
+    "上个",
+    "它",
+)
 
 # 「再来一次」类是重放上一动作，不在此处理（需 last_action 重放逻辑）。
 _REPLAY_RE = re.compile(
@@ -36,8 +49,9 @@ _MULTI_WORDS = ("和", "、", "然后", "同时", "顺便", "一起")
 _ON_OFF_VERBS = ("关掉", "关闭", "关上", "熄灭", "打开", "开启", "启动", "拉开", "关", "开")
 # 媒体类确切动作动词：同样「动词+实体名」。
 _ACTION_VERBS = ("取消静音", "暂停", "停止", "静音", "播放", "锁上", "上锁", "解锁")
-# 了字形开关说法归一到标准动词：把它关了 -> 关掉{entity_name}
-_VERB_ALIASES = {"关了": "关掉", "开了": "打开"}
+# 了字形/单字开关说法归一到标准动词：把它关了 -> 关掉{entity_name}；
+# 单字「关{entity}」会被文法误读成相对调暗，必须归一成「关掉{entity}」。
+_VERB_ALIASES = {"关了": "关掉", "开了": "打开", "关": "关掉", "开": "打开"}
 # 设值类谓语前缀：改写成「实体名+谓语」，如 客厅空调调到26度。
 _SET_PREFIXES = ("设置到", "设置成", "调到", "调至", "设为", "设成", "调成", "改成")
 # 属性词 + 设值/相对调节，如 音量调高一点、亮度调到50%。
@@ -152,6 +166,25 @@ class ContextStore:
                 return None
             return ctx.copy()
 
+    def get_member_latest(
+        self, member_id: str, now: float | None = None
+    ) -> ShortContext | None:
+        """取该成员任意会话里最近一条未过期上下文。
+
+        Web 前端新建对话、渠道切换等会让 session_id 变化，严格按会话隔离
+        会导致「刚打开筒灯，关掉它」接不上；同成员跨会话回退到最近一条，
+        仍不跨成员。TTL 过期不回退。
+        """
+        with self._lock:
+            candidates = [
+                ctx
+                for (member, _session), ctx in self._items.items()
+                if member == member_id and not ctx.is_expired(now)
+            ]
+            if not candidates:
+                return None
+            return max(candidates, key=lambda ctx: ctx.updated_at).copy()
+
     def clear(
         self, member_id: str | None = None, session_id: str | None = None
     ) -> int:
@@ -205,7 +238,7 @@ def _rewrite_predicate(entity_name: str, predicate: str) -> str | None:
     if predicate in _VERB_ALIASES:
         return f"{_VERB_ALIASES[predicate]}{entity_name}"
     if predicate in _ON_OFF_VERBS or predicate in _ACTION_VERBS:
-        return f"{predicate}{entity_name}"
+        return f"{_VERB_ALIASES.get(predicate, predicate)}{entity_name}"
     if predicate == "继续播放":
         return f"{entity_name}{predicate}"
     for prefix in _SET_PREFIXES:
@@ -303,4 +336,35 @@ def resolve_reference(
             if verb in _ON_OFF_VERBS or verb in _ACTION_VERBS:
                 return f"{verb}{ctx.entity_name}"
             return None
+    return None
+
+
+def reference_verb(text: str) -> str | None:
+    """提取简单开关指代句的动词（关掉它/关闭刚才那个/把它关掉/那个关掉）。
+
+    供改写文本解析失败时按 entity_id 直达执行的兜底：只认确切的
+    开关动词 + 指代词组合，其余（设值/相对调节/查询）返回 None，
+    仍走改写解析路径，不在此猜。
+    """
+    cleaned = _clean(text)
+    if not cleaned or _REPLAY_RE.match(cleaned):
+        return None
+    if any(word in cleaned for word in _MULTI_WORDS):
+        return None
+    body = cleaned
+    if body.startswith("再") and any(pronoun in body[1:] for pronoun in PRONOUNS):
+        body = body[1:]
+    for pronoun in PRONOUNS:
+        if body.startswith(f"把{pronoun}"):
+            verb = body[len(pronoun) + 1 :]
+            verb = _VERB_ALIASES.get(verb, verb)
+            return verb if verb in _ON_OFF_VERBS else None
+        if body.startswith(pronoun):
+            verb = body[len(pronoun) :]
+            verb = _VERB_ALIASES.get(verb, verb)
+            return verb if verb in _ON_OFF_VERBS else None
+        if body.endswith(pronoun):
+            verb = body[: -len(pronoun)]
+            verb = _VERB_ALIASES.get(verb, verb)
+            return verb if verb in _ON_OFF_VERBS else None
     return None

@@ -187,6 +187,59 @@ async def test_context_reference_and_asr_end_to_end(env):
     assert result is not None and result.status == "executed", result
 
 
+@pytest.mark.parametrize(
+    "phrase", ["关上一个", "关掉它", "关闭刚才那个", "关闭刚才的", "把它关掉"]
+)
+async def test_context_reference_real_world_sequence(env, phrase):
+    # 实测回归：打开后指代关闭的各种说法都必须接住（同会话）。
+    result = await env.engine.route(admin(), "打开客厅灯", session_id=7)
+    assert result is not None and result.status == "executed", result
+    env.adapter.calls.clear()
+    result = await env.engine.route(admin(), phrase, session_id=7)
+    assert result is not None and result.status == "executed", (phrase, result)
+    assert env.adapter.calls[-1][0:2] == ("light", "turn_off"), (phrase, env.adapter.calls)
+    assert env.adapter.calls[-1][2].get("entity_id") == "light.living"
+
+
+async def test_context_reference_cross_session_same_member(env):
+    # 新建对话 session 变化时，同成员回退最近上下文；跨成员不回退。
+    result = await env.engine.route(admin(), "打开客厅灯", session_id=7)
+    assert result is not None and result.status == "executed", result
+    env.adapter.calls.clear()
+    result = await env.engine.route(admin(), "关掉它", session_id=99)
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("light", "turn_off")
+    other = SimpleNamespace(id=2, username="other", role="admin")
+    env.adapter.calls.clear()
+    result = await env.engine.route(other, "关掉它", session_id=100)
+    assert result is None or result.status != "executed", result
+    assert env.adapter.calls == []
+
+
+async def test_context_remembered_when_already_satisfied(env):
+    # 已达目标状态（本来就是开着的）也要记上下文，下一句指代才接得上。
+    result = await env.engine.route(admin(), "打开客厅灯", session_id=7)
+    assert result is not None and result.status == "executed", result
+    assert env.engine._context.get(1, 7) is not None
+    env.adapter.calls.clear()
+    result = await env.engine.route(admin(), "关闭刚才那个", session_id=7)
+    assert result is not None and result.status == "executed", result
+
+
+async def test_context_direct_execute_when_name_unparseable(env):
+    # 改写出的实体名无法被文法解析时，按 entity_id 直达执行。
+    from app.fastpath.context import ShortContext
+
+    env.engine._context.remember(ShortContext(
+        member_id=1, session_id=7, entity_id="light.living",
+        entity_name="不存在的设备名XYZ", domain="light",
+    ))
+    result = await env.engine.route(admin(), "关掉它", session_id=7)
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("light", "turn_off")
+    assert env.adapter.calls[-1][2].get("entity_id") == "light.living"
+
+
 async def test_learning_loop_local_stores(env, tmp_path):
     env.engine._settings = lambda: {
         **Config().global_settings()["fast_path"],
