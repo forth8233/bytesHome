@@ -458,3 +458,28 @@ async def test_text(
     if engine is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "fast path is not available")
     return await engine.test(payload.text, user)
+
+
+class CandidateConfirmIn(BaseModel):
+    phrase: str = Field(min_length=1, max_length=200)
+
+
+@router.get("/candidates")
+async def list_candidates(user: AdminUser, request: Request) -> dict[str, Any]:
+    """慢路径回流的候选规则（待显式确认，沉默不是同意）。"""
+    engine = getattr(request.app.state, "fast_path", None)
+    if engine is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "fast path is not available")
+    return {"candidates": engine.list_candidates()}
+
+
+@router.post("/candidates/confirm")
+async def confirm_candidate(
+    payload: CandidateConfirmIn, user: AdminUser, request: Request
+) -> dict[str, Any]:
+    engine = getattr(request.app.state, "fast_path", None)
+    if engine is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "fast path is not available")
+    if not engine.confirm_candidate(payload.phrase):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "candidate not found")
+    return {"confirmed": True, "phrase": payload.phrase}

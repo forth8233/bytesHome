@@ -240,7 +240,7 @@ async def test_negation_falls_to_slow_path(env, text):
 
 @pytest.mark.parametrize(
     "text",
-    ["半小时后关空调", "明天早上打开窗帘", "睡前关灯", "过会儿关空调", "每天晚上关灯"],
+    ["明天早上打开窗帘", "睡前关灯", "过会儿关空调", "每天晚上关灯"],
 )
 def test_unschedulable_time_detected(text):
     markers = detect_time_markers(text)
@@ -255,7 +255,7 @@ def test_time_not_false_positive(text):
 
 
 @pytest.mark.parametrize(
-    "text", ["半小时后关空调", "明天早上打开窗帘", "睡前关灯"]
+    "text", ["明天早上打开窗帘", "睡前关灯"]
 )
 async def test_time_falls_to_slow_path(env, text):
     assert await env.engine.route(admin(), text) is None

@@ -171,6 +171,19 @@ def parse_schedule(text: str) -> ScheduleSpec | None:
         # 剥出后仍保留动作动词才算定时
         return stripped if _has_action(stripped) else ""
 
+    # ---- 半小时/一刻钟后：日常高频延迟说法 ----
+    hm2 = re.search(r"(半个?小时|一刻钟)(?:后|之后|以后)", s)
+    if hm2 and not _has_verb_before(hm2.start(), s):
+        delay = 1800 if "半" in hm2.group(1) else 900
+        a = re.sub(r"(半个?小时|一刻钟)(?:后|之后|以后)", "", s).strip(" ，,")
+        if a and _has_action(a):
+            return ScheduleSpec(
+                kind="relative", title=s,
+                summary="半小时后" if delay == 1800 else "一刻钟后",
+                run_at=utcnow() + timedelta(seconds=delay),
+                delay_seconds=delay, action_text=a,
+            )
+
     # ---- 相对时间 N分钟后/小时后：时间词在动作之前 ----
     m = _DELAY_RE.search(s)
     if m:

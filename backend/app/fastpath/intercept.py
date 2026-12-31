@@ -122,7 +122,6 @@ _UNSCHEDULABLE_WORDS = (
     "过会儿", "过一会", "过一会儿", "等会儿", "等一会", "等一下", "等一等",
     "一会儿后", "稍后", "晚点", "晚些", "迟点", "迟些",
     "定时", "延时", "延迟", "预约",
-    "半小时", "半个小时", "一刻钟",
 )
 _UNSCHEDULABLE_RE = re.compile(
     r"[0-9一二两三四五六七八九十百]+个?(?:天|周|个月)(?:后|之后|以后)"
@@ -183,7 +182,10 @@ def detect_time_markers(
         start = normalized.find(word)
         if start < 0 or _is_scene_name_at(normalized, start + len(word)):
             continue
-        if canonical == "unschedulable":
+        # 词库旧标注把半小时后记为 unschedulable，定时层已支持，以代码为准
+        if canonical == "unschedulable" and not re.fullmatch(
+            r"(半个?小时|一刻钟)(?:后|之后|以后)", word
+        ):
             markers.append(Intercept("time", word, schedulable=False))
             seen.add(word)
         elif canonical == "schedulable" and not name_context:
@@ -191,6 +193,9 @@ def detect_time_markers(
             seen.add(word)
 
     match = _DELAY_RE.search(normalized)
+    if match:
+        markers.append(Intercept("time", match.group(0), schedulable=True))
+    match = re.search(r"(半个?小时|一刻钟)(?:后|之后|以后)", normalized)
     if match:
         markers.append(Intercept("time", match.group(0), schedulable=True))
 

@@ -203,6 +203,7 @@ DEFAULT_GLOBAL: dict[str, Any] = {
         "member_rate_limit_per_minute": 30,
         "golden_set_min_hit_rate": 0.9,
         "voice_enabled": True,
+        "learning_dir": "data/fastpath-learning",
         "voice_max_group_actions": 50,
         "voice_default_steps": {
             "brightness": 10,

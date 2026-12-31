@@ -29,7 +29,12 @@ from app.fastpath.emotional import (
     emotional_hint,
     match_emotional,
 )
+from app.fastpath.asr import correct as asr_correct
+from app.fastpath.context import ContextStore, ShortContext, resolve_reference
+from app.fastpath.disambiguation import confidence_for, rank_candidates
 from app.fastpath.grammar import UNIT_BY_DOMAIN, ParsedIntent, parse_choice, parse_intent
+from app.fastpath.learning import CandidateRuleStore, CounterStore, MissStore
+from app.fastpath.lexicon_governance import filter_entries
 from app.fastpath.intercept import detect_negation, detect_time_markers
 from app.fastpath.normalize import normalize
 from app.fastpath.schedule import ScheduleSpec, parse_schedule
@@ -99,6 +104,7 @@ class RouteResult:
     proposal: dict[str, Any] | None = None
     candidates: list[dict[str, Any]] = field(default_factory=list)
     hint: dict[str, Any] | None = None
+    confidence: float = 0.0
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -110,6 +116,7 @@ class RouteResult:
             "tool_results": self.tool_results,
             "proposal": self.proposal,
             "candidates": self.candidates,
+            "confidence": self.confidence,
         }
 
 
@@ -140,10 +147,18 @@ class FastPathEngine:
         self._last: dict[tuple[int, int], dict[str, Any]] = {}
         self._last_voice: dict[tuple[int, int], dict[str, Any]] = {}
         self._rate: dict[int, deque[float]] = {}
+        self._last_executed: dict[tuple[int, int], dict[str, Any]] = {}
         self._counters: Counter[str] = Counter()
         self._latencies: deque[int] = deque(maxlen=200)
         self._rule_hits: Counter[str] = Counter()
         self._fallback_reasons: Counter[str] = Counter()
+        self._context = ContextStore()
+        self._usage: Counter[str] = Counter()
+        self._learning_dir: str | None = None
+        self._miss_store: MissStore | None = None
+        self._counter_store: CounterStore | None = None
+        self._candidate_store: CandidateRuleStore | None = None
+        self._quarantined_entries = 0
 
     async def reload(self) -> None:
         async with self._session_factory() as session:
@@ -246,6 +261,8 @@ class FastPathEngine:
             }
             for row in group_rows
         ]
+        entries, quarantined = filter_entries(entries)
+        self._quarantined_entries = len(quarantined)
         try:
             lexicon = VoiceLexicon.from_entries(entries)
             parser = VoiceParser(
@@ -281,7 +298,118 @@ class FastPathEngine:
     def enabled(self) -> bool:
         return bool(self._settings().get("enabled", True))
 
+    def _ensure_learning(self) -> None:
+        """学习闭环本地存储懒初始化（配置 learning_dir 才启用，只存本地）。"""
+        settings = self._settings()
+        learning_dir = settings.get("learning_dir") or None
+        if learning_dir == self._learning_dir:
+            return
+        self._learning_dir = learning_dir
+        if not learning_dir:
+            self._miss_store = self._counter_store = self._candidate_store = None
+            return
+        from pathlib import Path
+
+        base = Path(str(learning_dir))
+        self._miss_store = MissStore(base / "misses.jsonl")
+        self._counter_store = CounterStore(base / "counters.json")
+        self._candidate_store = CandidateRuleStore(base / "candidates.json")
+        saved = self._counter_store.load()
+        for key, value in (saved.get("counters") or {}).items():
+            self._counters[key] = max(self._counters[key], int(value))
+        for key, value in (saved.get("fallback_reasons") or {}).items():
+            self._fallback_reasons[key] = max(self._fallback_reasons[key], int(value))
+
+    def propose_candidate(self, phrase: str, actions: list[dict], source: str = "slow_path"):
+        """慢路径成功指令回流候选规则；显式确认前永不自动执行。"""
+        self._ensure_learning()
+        if self._candidate_store is None:
+            return None
+        return self._candidate_store.propose(phrase, actions, source)
+
+    def confirm_candidate(self, phrase: str) -> bool:
+        self._ensure_learning()
+        return bool(self._candidate_store and self._candidate_store.confirm(phrase))
+
+    def list_candidates(self) -> list[dict[str, Any]]:
+        self._ensure_learning()
+        return self._candidate_store.list_pending() if self._candidate_store else []
+
     async def route(
+        self,
+        member,
+        text: str,
+        session_id: int | None = None,
+        *,
+        channel: str = "",
+        channel_ref: str = "",
+    ) -> RouteResult | None:
+        self._ensure_learning()
+        original = text
+        if not text.strip().startswith("/"):
+            known = {a.alias for a in self._aliases} | {a.display_name for a in self._aliases}
+            corrected, applied = asr_correct(text, known or None)
+            if applied:
+                self._counters["asr_corrected"] += 1
+                text = corrected
+            ctx = self._context.get(member.id, session_id or 0)
+            if ctx is not None:
+                rewritten = resolve_reference(text, ctx)
+                if rewritten:
+                    self._counters["context_resolved"] += 1
+                    text = rewritten
+            # 已确认候选规则：精确说法命中才执行，仍过 ActionGuard
+            if self._candidate_store is not None:
+                for rule in self._candidate_store.confirmed_rules():
+                    if rule.get("phrase") == text.strip():
+                        guard = await self._guard.check(
+                            rule.get("actions") or [], member=member,
+                            source="chat_fast_path_candidate",
+                        )
+                        if guard.passed and not guard.requires_confirm:
+                            intent = ParsedIntent(kind="control", original=text)
+                            result = await self._execute(
+                                member, intent, guard.actions,
+                                (member.id, session_id or 0),
+                            )
+                            result.confidence = 0.9
+                            return result
+                        break
+        result = await self._route_inner(
+            member, text, session_id, channel=channel, channel_ref=channel_ref
+        )
+        if result is None:
+            if self._miss_store is not None:
+                reason = (
+                    self._fallback_reasons.most_common(1)[0][0]
+                    if self._fallback_reasons else "no_match"
+                )
+                self._miss_store.record(original, reason, member_id=member.id)
+        else:
+            if result.status == "executed" and result.actions:
+                first = result.actions[0]
+                entity_id = str(first.get("entity_id") or "")
+                if entity_id:
+                    self._usage[entity_id] += 1
+                    self._context.remember(ShortContext(
+                        member_id=member.id, session_id=session_id or 0,
+                        entity_id=entity_id,
+                        entity_name=self._name_of(entity_id),
+                        domain=str(first.get("domain") or ""),
+                        last_action=dict(first),
+                    ))
+            if not result.confidence:
+                result.confidence = confidence_for(
+                    matched="exact" if result.status == "executed" else "alias",
+                    ambiguous=result.status == "clarify",
+                    residue_ok=True,
+                    entity_count=len(result.actions) or 1,
+                )
+        if self._counter_store is not None:
+            self._counter_store.save(dict(self._counters), dict(self._fallback_reasons))
+        return result
+
+    async def _route_inner(
         self,
         member,
         text: str,
@@ -303,6 +431,10 @@ class FastPathEngine:
         # 斜杠命令是结构化显式指令，不拦截。
         if not text.strip().startswith("/"):
             blocked = detect_negation(text, self._lexicon_words("negation_words"))
+            if blocked is not None and blocked.kind == "undo":
+                undone = await self._try_undo(member, key, started)
+                if undone is not None:
+                    return undone
             if blocked is not None:
                 self._pending.pop(key, None)
                 self._counters[f"intercepted_{blocked.kind}"] += 1
@@ -1374,6 +1506,47 @@ class FastPathEngine:
             "expires": time.monotonic() + ttl,
         }
 
+    _REVERSE_SERVICES = {
+        "turn_on": "turn_off", "turn_off": "turn_on",
+        "open_cover": "close_cover", "close_cover": "open_cover",
+        "media_play": "media_pause", "media_pause": "media_play",
+    }
+
+    async def _try_undo(self, member, key, started) -> RouteResult | None:
+        """撤销快路径自己刚执行的可逆动作；不可逆/安防/过期落慢路径。"""
+        record = self._last_executed.get(key)
+        if record is None or record["expires"] < time.monotonic():
+            return None
+        reverse: list[dict[str, Any]] = []
+        for action in record["actions"]:
+            domain, service = action.get("domain"), action.get("service")
+            if domain in ("lock", "alarm_control_panel", "camera", "scene", "script"):
+                return None
+            if service == "volume_mute":
+                data = dict(action.get("data") or {})
+                data["is_volume_muted"] = not data.get("is_volume_muted", True)
+                reverse.append({**action, "data": data})
+            elif service in self._REVERSE_SERVICES:
+                reverse.append(
+                    {**action, "service": self._REVERSE_SERVICES[service], "data": {}}
+                )
+            else:
+                return None
+        if not reverse:
+            return None
+        guard = await self._guard.check(
+            reverse, member=member, source="chat_fast_path_undo"
+        )
+        if not guard.passed or guard.requires_confirm:
+            return None
+        self._last_executed.pop(key, None)
+        intent = ParsedIntent(kind="control", original="撤销刚才的操作")
+        result = await self._execute(
+            member, intent, guard.actions, key, reply="已撤销刚才的操作。"
+        )
+        self._counters["undo_executed"] += 1
+        return self._finish(result, started)
+
     async def _execute(
         self,
         member,
@@ -1460,6 +1633,10 @@ class FastPathEngine:
                 tool_results=results,
             )
         self._counters["executed"] += 1
+        self._last_executed[key] = {
+            "actions": [dict(action) for action in actions],
+            "expires": time.monotonic() + 300,
+        }
         if entities is None:
             entities = [
                 EntityRef(
@@ -1525,7 +1702,11 @@ class FastPathEngine:
         key: tuple[int, int],
     ) -> RouteResult:
         limit = max(1, int(settings.get("max_candidates", 3)))
-        options = candidates[:limit]
+        ranked = rank_candidates(
+            candidates, room_hint=intent.target or "",
+            usage_counts=dict(self._usage),
+        )
+        options = ranked[:limit]
         lines = [
             f"{index + 1} {ref.name}"
             for index, ref in enumerate(options)
@@ -2134,6 +2315,7 @@ class FastPathEngine:
             "aliases_loaded": len(self._aliases),
             "voice_loaded": self._voice is not None,
             "voice_entries": self._voice_entries,
+            "quarantined_entries": self._quarantined_entries,
         }
 
     async def voice_directory(self) -> dict[str, Any]:

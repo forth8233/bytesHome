@@ -151,3 +151,60 @@ def test_default_whitelist_covers_media_services():
 
     assert SERVICE_RISK_OVERRIDES["lock.unlock"] == "high"
     assert SERVICE_RISK_OVERRIDES["alarm_control_panel.alarm_disarm"] == "high"
+
+
+async def test_half_hour_delay_schedules_not_immediate(env):
+    result = await env.engine.route(admin(), "半小时后关空调")
+    assert result is not None and "定时" in result.reply, result
+    assert env.adapter.calls == []
+
+
+async def test_undo_last_fastpath_action(env):
+    result = await env.engine.route(admin(), "打开客厅灯")
+    assert result is not None and result.status == "executed", result
+    env.adapter.calls.clear()
+    result = await env.engine.route(admin(), "取消刚才的操作")
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("light", "turn_off")
+    assert env.adapter.calls[-1][2].get("entity_id") == "light.living"
+
+
+async def test_undo_without_history_falls_to_slow_path(env):
+    assert await env.engine.route(admin(), "取消刚才的操作") is None
+    assert env.adapter.calls == []
+
+
+async def test_context_reference_and_asr_end_to_end(env):
+    result = await env.engine.route(admin(), "打开客厅灯")
+    assert result is not None and result.status == "executed", result
+    env.adapter.calls.clear()
+    result = await env.engine.route(admin(), "把它关掉")
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("light", "turn_off")
+    # ASR 音近纠错：课厅灯 -> 客厅灯
+    env.adapter.calls.clear()
+    result = await env.engine.route(admin(), "打开课厅灯")
+    assert result is not None and result.status == "executed", result
+
+
+async def test_learning_loop_local_stores(env, tmp_path):
+    env.engine._settings = lambda: {
+        **Config().global_settings()["fast_path"],
+        "learning_dir": str(tmp_path),
+    }
+    # 未命中落盘 + counters 持久化
+    assert await env.engine.route(admin(), "把那个东西弄一下") is None
+    assert (tmp_path / "misses.jsonl").exists()
+    assert (tmp_path / "counters.json").exists()
+    # 候选规则：未确认不执行，显式确认后才执行
+    env.engine.propose_candidate(
+        "晚安模式", [{"domain": "light", "service": "turn_off",
+                      "entity_id": "light.living", "data": {}}]
+    )
+    env.adapter.calls.clear()
+    result = await env.engine.route(admin(), "晚安模式")
+    assert not env.adapter.calls
+    assert env.engine.confirm_candidate("晚安模式")
+    result = await env.engine.route(admin(), "晚安模式")
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("light", "turn_off")
