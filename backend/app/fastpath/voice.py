@@ -56,7 +56,7 @@ DOMAIN_PREFERENCE = {
     "climate": ("targetTemp", "mode", "speed", "status"),
     "water_heater": ("targetTemp", "mode", "status"),
     "cover": ("course", "angle", "status"),
-    "media_player": ("volume", "source", "status"),
+    "media_player": ("volume", "source", "playback", "upDown", "mute", "stop", "status"),
     "fan": ("speed", "mode", "status"),
     "humidifier": ("targetHumidity", "mode", "status"),
     "switch": ("systemSwitch", "status"),
@@ -259,7 +259,7 @@ _SCENE_VERBS = {
     "关闭": "stop",
     "停止": "stop",
 }
-_SCENE_NOUNS = ("场景", "脚本", "自动化")
+_SCENE_NOUNS = ("场景", "脚本", "自动化", "模式")
 _SCENE_OP_WORDS = {
     "execute": "执行",
     "trigger": "触发",
@@ -314,6 +314,11 @@ def _derived_core(friendly: str) -> str:
     return core
 
 QUERY_FUNCTION_HINTS = {
+    # 词库查询词「温度多少/多少度」会吃掉功能词「温度」的 span，
+    # 靠 hint 把功能补回来，否则误判成 status 查询。
+    "温度多少": "targetTemp",
+    "多少度": "targetTemp",
+    "几度": "targetTemp",
     "多亮": "brightness",
     "多暗": "brightness",
     "多热": "targetTemp",
@@ -341,6 +346,23 @@ UNIT_COMPATIBLE = {
 _NUMBER_TEXT_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 
+_RELATIVE_NUMERIC_SUFFIX_RE = re.compile(
+    r"(?:百分之[0-9零〇一二两三四五六七八九十百千壹贰叁肆伍陆柒捌玖拾佰仟]+"
+    r"|[0-9]+(?:\.[0-9]+)?%?"
+    r"|[零〇一二两三四五六七八九十百千壹贰叁肆伍陆柒捌玖拾佰仟]+)"
+    r"(?:摄氏度|华氏度|度|档|个百分点|%|k|°)?$"
+)
+
+
+def _relative_stem(key: str) -> str:
+    """从带数值相对别名剥出词干：大百分之50→大，亮60档→亮，强52%→强。"""
+    match = _RELATIVE_NUMERIC_SUFFIX_RE.search(key)
+    if match is None or match.start() == 0:
+        return ""
+    stem = key[: match.start()]
+    return stem if len(stem) <= 4 else ""
+
+
 @dataclass
 class VoiceLexicon:
     functions: dict[str, str] = field(default_factory=dict)
@@ -358,6 +380,17 @@ class VoiceLexicon:
     decrease_bases: dict[str, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
     stems: dict[str, tuple[int, tuple[str, ...]]] = field(default_factory=dict)
     values: dict[str, tuple[float, str]] = field(default_factory=dict)
+    # 场景名（回家场景/睡眠模式…）：key 为说法，value 为规范名。
+    # 此前 sceneName 条目在 from_entries 被静默跳过，现安放于此供场景回退匹配。
+    scenes: dict[str, str] = field(default_factory=dict)
+    # 更新版词库新增子库：拦截/感受词表与代码内规则镜像，加载后保留不丢弃
+    # key=说法，value=canonical（negation/undo、unschedulable/schedulable），
+    # 由 intercept 消费；只存词不存语义等于没接上。
+    negation_words: dict[str, str] = field(default_factory=dict)
+    time_words: dict[str, str] = field(default_factory=dict)
+    feeling_words: dict[str, str] = field(default_factory=dict)
+    # 带数值相对别名（大百分之50 等）回收出的词干条数，见 from_entries
+    relative_numeric_recovered: int = 0
 
     @classmethod
     def from_entries(cls, entries: Iterable[LexiconEntry]) -> "VoiceLexicon":
@@ -396,6 +429,19 @@ class VoiceLexicon:
                 lexicon.query_words.add(key)
             elif name == "little":
                 lexicon.little_words.add(key)
+            elif name == "negation":
+                lexicon.negation_words.setdefault(key, entry.canonical)
+            elif name == "time":
+                lexicon.time_words.setdefault(key, entry.canonical)
+            elif name == "feeling":
+                lexicon.feeling_words.setdefault(key, entry.canonical)
+            elif name == "sceneName":
+                lexicon.scenes.setdefault(key, entry.canonical or entry.term)
+                for suffix in ("场景", "模式"):
+                    if key.endswith(suffix) and len(key) > len(suffix):
+                        lexicon.scenes.setdefault(
+                            key[: -len(suffix)], entry.canonical or entry.term
+                        )
             elif name in ("increase", "decrease"):
                 direction = 1 if name == "increase" else -1
                 if entry.numeric_value is None:
@@ -408,6 +454,17 @@ class VoiceLexicon:
                     if entry.source == "pdf":
                         lexicon.stems.setdefault(
                             key, (direction, tuple(entry.functions))
+                        )
+                else:
+                    # 带数值相对别名（大百分之50/亮60档…）此前整批丢弃（占展开
+                    # 总量约 70%）。组合式回收：剥掉数值后缀得到词干，登记进
+                    # stems（受 _find_stem 守护：后面必须跟数量/一点才触发，
+                    # 「太亮了」不会被误判成调亮），调节量仍由数量槽位抽取。
+                    stem = _relative_stem(key)
+                    if stem:
+                        lexicon.relative_numeric_recovered += 1
+                        lexicon.stems.setdefault(
+                            stem, (direction, tuple(entry.functions))
                         )
             elif name == "value" and entry.numeric_value is not None:
                 unit = "%" if entry.canonical.endswith("%") else ""
@@ -449,6 +506,7 @@ class VoiceLexicon:
             for key in mapping
         ]
         lengths.extend(len(key) for key in self.query_words | self.little_words)
+        lengths.extend(len(key) for key in self.scenes)
         return max(lengths, default=1)
 
 
@@ -637,6 +695,14 @@ class VoiceParser:
         slots.targets = targets
 
         self._action_slots(normalized, spans, slots)
+        if (
+            slots.direction
+            and slots.unit == "%"
+            and slots.value is not None
+            and abs(float(slots.value)) > 100
+        ):
+            # 「调高百分之2000」类枚举垃圾说法不执行，落慢路径确认真实意图
+            return None
         if slots.target_kind == "type":
             targets = self._group_targets(
                 slots,
@@ -806,7 +872,7 @@ class VoiceParser:
 
         match = self._find_combined(text, spans, combined)
         if match is None:
-            return [], []
+            return self._scene_name_target(text, spans, slots, states)
         key, kind, payload, start, end = match
         spans.add(start, end)
 
@@ -844,6 +910,71 @@ class VoiceParser:
                 ], []
             return [], resolution.entities
         return [self.entity_from_ref(ref, states) for ref in resolution.entities], []
+
+    def _scene_name_target(
+        self,
+        text: str,
+        spans: "_Spans",
+        slots: VoiceSlots,
+        states: dict[str, dict],
+    ) -> tuple[list[VoiceEntity], list[EntityRef]]:
+        """词库场景名安放后的回退匹配：打开睡眠模式 / 执行回家场景。
+
+        只有句中带场景动词或场景/模式后缀、且 HA 里存在同名场景/脚本/自动化
+        实体时才命中；没有对应实体就返回空，整句落慢路径，不凭空造场景。
+        """
+        if not self._lexicon.scenes:
+            return [], []
+        has_cue = any(
+            word in text
+            for word in ("场景", "模式", "执行", "打开", "开启", "进入", "启动", "激活", "触发")
+        )
+        if not has_cue:
+            return [], []
+        best: tuple[int, str, str, int] | None = None
+        for key, canonical in self._lexicon.scenes.items():
+            if len(key) < 2:
+                continue
+            start = text.find(key)
+            if start < 0 or not spans.free(start, start + len(key)):
+                continue
+            rank = (len(key), key, canonical, start)
+            if best is None or rank[0] > best[0]:
+                best = rank
+        if best is None:
+            return [], []
+        _, key, canonical, start = best
+        base = canonical
+        for suffix in ("场景", "模式"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+        candidates: list[EntityRef] = []
+        for entity_id, state in states.items():
+            domain = entity_id.split(".", 1)[0]
+            if domain not in _SCENE_TARGET_DOMAINS:
+                continue
+            attributes = (state or {}).get("attributes") or {}
+            friendly = normalize_voice(str(attributes.get("friendly_name") or ""))
+            if friendly in (normalize_voice(canonical), normalize_voice(base), key):
+                candidates.append(
+                    EntityRef(
+                        entity_id=entity_id,
+                        name=str(attributes.get("friendly_name") or entity_id),
+                        area_id=self._area_of(entity_id),
+                        domain=domain,
+                        can_control=True,
+                    )
+                )
+        if len(candidates) != 1:
+            if len(candidates) > 1:
+                slots.target_kind = "entity"
+                slots.target_text = key
+                return [], candidates
+            return [], []
+        spans.add(start, start + len(key))
+        slots.target_kind = "entity"
+        slots.target_text = key
+        return [self.entity_from_ref(candidates[0], states)], []
 
     def _domain_of_name(self, key: str, states: dict[str, dict]) -> str | None:
         """场景、脚本、自动化按名字定位时不能靠词面推断域，否则会被误判成灯具。"""
@@ -1097,6 +1228,13 @@ class VoiceParser:
         if slots.query and not slots.function:
             for hint, function in QUERY_FUNCTION_HINTS.items():
                 if hint in text:
+                    # 「客厅温度多少」问的是传感器读数（value），
+                    # 「客厅空调温度多少」问的才是空调目标温度。
+                    if function == "targetTemp" and not any(
+                        target.domain in ("climate", "water_heater")
+                        for target in slots.targets
+                    ):
+                        function = "value"
                     slots.function = function
                     break
 
@@ -1649,6 +1787,31 @@ class VoiceParser:
                     "service": service,
                     "entity_id": target.entity_id,
                     "data": {},
+                },
+                None,
+                None,
+                "",
+            )
+        if spec.kind == "action":
+            # 媒体播放控制：枚举值直接映射 HA 服务，无状态字段
+            service_data = {
+                "play": ("media_play", {}),
+                "pause": ("media_pause", {}),
+                "stop": ("media_stop", {}),
+                "next": ("media_next_track", {}),
+                "previous": ("media_previous_track", {}),
+                "mute": ("volume_mute", {"is_volume_muted": True}),
+                "unmute": ("volume_mute", {"is_volume_muted": False}),
+            }.get(canonical.lower())
+            if service_data is None:
+                return None, None, None, ""
+            service, data = service_data
+            return (
+                {
+                    "domain": target.domain,
+                    "service": service,
+                    "entity_id": target.entity_id,
+                    "data": dict(data),
                 },
                 None,
                 None,
@@ -2254,11 +2417,12 @@ class VoiceParser:
         if found is None:
             return None
         key, (sign, functions), start, end = found
-        rest = text[end : end + 6]
+        rest = text[end : end + 8]
         if (
             any(char.isdigit() for char in rest)
             or any(word in rest for word in self._lexicon.little_words)
-            or rest.startswith("点")
+            or rest.startswith(("点", "百分之", "百分"))
+            or (rest and rest[0] in "一二两三四五六七八九十")
         ):
             return key, sign, tuple(functions), start, end
         return None

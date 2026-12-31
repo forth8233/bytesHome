@@ -28,6 +28,10 @@ FUNCTION_LABELS = {
     "angle": "角度",
     "volume": "音量",
     "source": "音源",
+    "playback": "播放控制",
+    "upDown": "切歌",
+    "mute": "静音",
+    "stop": "播放控制",
     "status": "状态",
     "fault": "故障码",
     "value": "数值",
@@ -403,6 +407,19 @@ def _media_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     )
     if source is not None:
         functions["source"] = source
+    # 播放控制类动作没有状态字段可读，kind="action" 由语音层按枚举值映射服务
+    functions["playback"] = FunctionSpec(
+        name="playback", kind="action", values=("play", "pause", "stop")
+    )
+    functions["stop"] = FunctionSpec(
+        name="stop", kind="action", values=("pause", "stop")
+    )
+    functions["upDown"] = FunctionSpec(
+        name="upDown", kind="action", values=("previous", "next")
+    )
+    functions["mute"] = FunctionSpec(
+        name="mute", kind="action", values=("mute", "unmute")
+    )
     return functions
 
 

@@ -59,7 +59,8 @@ ENTITY_CAPABILITY = [
     ("cover.", "light", "cover.open", ["open_cover", "close_cover", "set_cover_position"]),
     ("fan.", "air", "air.ventilate", ["turn_on", "turn_off", "set_percentage"]),
     ("humidifier.", "air", "air.humidify", ["turn_on", "turn_off", "set_humidity"]),
-    ("media_player.", "entertainment", "media.play", ["media_play", "media_pause", "volume_set"]),
+    ("media_player.", "entertainment", "media.play", ["media_play", "media_pause", "media_stop", "media_next_track",
+     "media_previous_track", "volume_set", "volume_up", "volume_down", "volume_mute"]),
 ]
 SKILL_ALLOWED_PERMISSIONS = {"read_state", "read_profile", "submit_proposal", "notify"}
 LEARNING_FORBIDDEN_TARGETS = {"policy", "risk_class", "allowed_actions", "authorization"}

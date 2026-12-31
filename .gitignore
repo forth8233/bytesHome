@@ -51,3 +51,5 @@ backend/tools/*.json.py
 # 一次性生成的诊断伴生文件（以下划线开头），非正式工具
 backend/tools/_ha_cfg.py
 backend/tools/_lights_out.json
+# 语音词库（用户本地文件，不进仓库；voice_template.xlsx 为已跟踪模板不受影响）
+语音控制技能_系统词库*.xlsx

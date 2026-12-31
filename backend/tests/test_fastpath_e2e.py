@@ -1,0 +1,153 @@
+"""新增快路径技能端到端回归：说法 → 解析 → 实体 → ActionGuard → 执行/拦截。
+
+覆盖媒体控制、感受词带房间、多设备并列、场景模式、相对数值，
+以及词库新子库（否定/时间/感受）被程序真正消费——词库里新增的
+词条（代码内规则没有的）必须能改变路由结果，而不是只存不用。
+"""
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import pytest
+
+from app.db.session import SessionFactory
+from app.fastpath.engine import FastPathEngine
+from app.fastpath.voice import VoiceLexicon, VoiceParser
+from app.fastpath.voice_import import load_seed_entries
+from app.fastpath.voice_lexicon import LexiconEntry
+from app.safety.guard import ActionGuard
+from app.services.config_service import DEFAULT_WHITELIST
+from tests.test_fastpath_intercept import (
+    ALIASES,
+    Config,
+    FakeAdapter,
+    FakeProposals,
+    FakeRegistry,
+    admin,
+)
+
+
+def _entry(lexicon: str, term: str, canonical: str) -> LexiconEntry:
+    return LexiconEntry(
+        lexicon=lexicon, term=term, canonical=canonical, alias=term, entry_type=2
+    )
+
+
+@pytest.fixture()
+def env(client):
+    config = Config()
+    adapter = FakeAdapter()
+    engine = FastPathEngine(
+        session_factory=SessionFactory,
+        config=config,
+        adapter=adapter,
+        guard=ActionGuard(config, SessionFactory),
+        proposals=FakeProposals(),
+    )
+    engine._aliases = list(ALIASES)
+    # 词库：冷启动种子 + 场景名 + 代码内规则没有的自定义新词，
+    # 用来证明新子库词条被拦截/感受层真正消费。
+    entries = load_seed_entries() + [
+        _entry("sceneName", "睡眠模式", "睡眠模式"),
+        _entry("negation", "千万别", "negation"),
+        _entry("time", "黎明前", "unschedulable"),
+        _entry("feeling", "热得不行", "hot"),
+    ]
+    engine._voice = VoiceParser(
+        VoiceLexicon.from_entries(entries), list(ALIASES), FakeRegistry()
+    )
+    engine._voice_entries = len(entries)
+    return SimpleNamespace(engine=engine, adapter=adapter)
+
+
+def _services(env) -> list[tuple[str, str]]:
+    return [(domain, service) for domain, service, _ in env.adapter.calls]
+
+
+async def test_media_next_track_end_to_end(env):
+    result = await env.engine.route(admin(), "客厅电视下一首")
+    assert result is not None and result.status == "executed", result
+    assert ("media_player", "media_next_track") in _services(env)
+
+
+async def test_media_mute_and_unmute_end_to_end(env):
+    result = await env.engine.route(admin(), "客厅电视静音")
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("media_player", "volume_mute")
+    assert env.adapter.calls[-1][2]["is_volume_muted"] is True
+
+    result = await env.engine.route(admin(), "取消静音")
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][2]["is_volume_muted"] is False
+
+
+async def test_media_volume_up_end_to_end(env):
+    result = await env.engine.route(admin(), "客厅电视音量大一点")
+    assert result is not None and result.status == "executed", result
+    assert any(domain == "media_player" for domain, _ in _services(env))
+
+
+async def test_feeling_with_room_end_to_end(env):
+    result = await env.engine.route(admin(), "客厅太亮了")
+    assert result is not None and result.status == "executed", result
+    # 只作用于客厅设备（调暗/关帘均可），不跨房间猜卧室设备
+    entities = [call[2].get("entity_id") for call in env.adapter.calls]
+    assert entities and all(entity.endswith(".living") for entity in entities)
+
+
+async def test_multi_device_end_to_end(env):
+    result = await env.engine.route(admin(), "打开客厅灯和卧室灯")
+    assert result is not None and result.status == "executed", result
+    entities = set()
+    for _, _, data in env.adapter.calls:
+        value = data.get("entity_id")
+        entities.update(value if isinstance(value, list) else [value])
+    assert {"light.living", "light.bedroom"} <= entities
+
+
+async def test_scene_mode_goes_to_proposal_not_direct(env):
+    # 场景无法展开实际动作按 high 定级：生成待确认提案，绝不直接执行。
+    result = await env.engine.route(admin(), "打开睡眠模式")
+    assert result is not None and result.status == "proposal", result
+    assert env.adapter.calls == []
+
+
+async def test_relative_numeric_end_to_end(env):
+    result = await env.engine.route(admin(), "客厅灯调亮一点")
+    assert result is not None and result.status == "executed", result
+    assert env.adapter.calls[-1][0:2] == ("light", "turn_on")
+
+
+async def test_lexicon_negation_word_is_consumed(env):
+    # 「千万别」只在词库里、代码内规则没有，仍必须拦截落慢路径。
+    assert await env.engine.route(admin(), "千万别关客厅灯") is None
+    assert env.adapter.calls == []
+    assert env.engine._counters["intercepted_negation"] >= 1
+    assert env.engine._fallback_reasons["intercepted_negation"] >= 1
+
+
+async def test_lexicon_time_word_is_consumed(env):
+    assert await env.engine.route(admin(), "黎明前关空调") is None
+    assert env.adapter.calls == []
+    assert env.engine._counters["intercepted_time"] >= 1
+
+
+async def test_lexicon_feeling_word_is_consumed(env):
+    # 「热得不行」只在词库感受词子库里，应映射成空调降温动作。
+    result = await env.engine.route(admin(), "热得不行")
+    assert result is not None and result.status == "executed", result
+    assert any(domain == "climate" for domain, _ in _services(env))
+
+
+def test_default_whitelist_covers_media_services():
+    allow = DEFAULT_WHITELIST["services"]["allow"]
+    assert "media_player.*" in allow
+    # 解除报警/关摄像头不进默认服务白名单；开锁即使在白名单也由
+    # ActionGuard 按 high 强制确认，且快路径前置拦截不直接执行。
+    assert not any(
+        pattern.startswith(("alarm_control_panel", "camera")) for pattern in allow
+    )
+    from app.safety.guard import SERVICE_RISK_OVERRIDES
+
+    assert SERVICE_RISK_OVERRIDES["lock.unlock"] == "high"
+    assert SERVICE_RISK_OVERRIDES["alarm_control_panel.alarm_disarm"] == "high"

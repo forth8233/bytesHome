@@ -72,15 +72,19 @@ def test_parse_row_rejects_unknown_lexicon() -> None:
 @pytest.mark.skipif(not WORKBOOK.exists(), reason="voice lexicon workbook missing")
 def test_parse_real_workbook() -> None:
     parsed = parse_workbook(WORKBOOK)
-    assert parsed.total_rows == 38917
+    assert parsed.total_rows == 39020  # 更新版词库 20261231（原版 38917 + 新增 103）
     assert parsed.error_count == 0
     assert set(parsed.source_rows) == set(LEXICONS)
     assert parsed.source_rows["increase"] == 12636
     assert parsed.source_rows["decrease"] == 14731
-    assert parsed.source_rows["sceneName"] == 58
-    assert parsed.source_rows["deviceType"] == 16
+    assert parsed.source_rows["sceneName"] == 76
+    assert parsed.source_rows["deviceType"] == 23
     assert set(parsed.alias_rows) == set(LEXICONS)
-    assert len(parsed.entries) == 128094
+    # 更新版新增子库必须真实入表（否定/时间/感受）
+    assert parsed.source_rows["negation"] == 12
+    assert parsed.source_rows["time"] == 34
+    assert parsed.source_rows["feeling"] == 8
+    assert len(parsed.entries) == 128250
 
     def base(lexicon: str) -> list:
         return [
@@ -105,7 +109,7 @@ def test_parse_real_workbook() -> None:
 
 def test_seed_entries() -> None:
     entries = load_seed_entries()
-    assert len(entries) == 37
+    assert len(entries) == 90  # 冷启动种子：方向词干/一点/查询 + 否定/时间/感受
     assert all(entry.source == "pdf" for entry in entries)
     stems = {entry.alias for entry in entries if entry.lexicon == "increase"}
     assert {"大", "亮", "升"} <= stems

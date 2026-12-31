@@ -22,6 +22,9 @@ LEXICONS = (
     "little",
     "unit",
     "deviceType",
+    "negation",
+    "time",
+    "feeling",
 )
 
 LEXICON_BY_NAME = {
@@ -40,6 +43,9 @@ LEXICON_BY_NAME = {
     "一点": "little",
     "单位": "unit",
     "设备类型": "deviceType",
+    "否定与撤销": "negation",
+    "时间限定": "time",
+    "感受词": "feeling",
 }
 
 _ALIAS_SPLIT = re.compile(r"[/、]")
@@ -139,6 +145,8 @@ def _canonical(
         return "little"
     if lexicon == "query":
         return "query"
+    if lexicon in ("negation", "time", "feeling"):
+        return identifier or term
     return term
 
 

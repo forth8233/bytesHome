@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import uuid
 from collections import Counter, deque
@@ -29,6 +30,7 @@ from app.fastpath.emotional import (
     match_emotional,
 )
 from app.fastpath.grammar import UNIT_BY_DOMAIN, ParsedIntent, parse_choice, parse_intent
+from app.fastpath.intercept import detect_negation, detect_time_markers
 from app.fastpath.normalize import normalize
 from app.fastpath.schedule import ScheduleSpec, parse_schedule
 from app.fastpath.rules import SceneRule, match_scene, scene_from_row
@@ -64,6 +66,10 @@ _STATE_LABELS = {
 
 _OFF_SERVICES = {"turn_off", "close_cover", "lock"}
 _ON_SERVICES = {"turn_on", "open_cover", "unlock"}
+
+
+def re_split_multi(body: str) -> list[str]:
+    return re.split(r"[和与、]", body)
 
 
 def _json_list(raw: str | None) -> list[str]:
@@ -262,6 +268,15 @@ class FastPathEngine:
             merged.update(value)
         return merged
 
+    def _lexicon_words(self, attr: str) -> dict[str, str]:
+        """词库新子库词表（negation/time/feeling），供拦截与感受层消费。
+
+        词库未加载（冷启动无种子行）时返回空表，代码内规则仍生效。
+        """
+        lexicon = getattr(self._voice, "_lexicon", None)
+        words = getattr(lexicon, attr, None)
+        return dict(words) if isinstance(words, dict) else {}
+
     @property
     def enabled(self) -> bool:
         return bool(self._settings().get("enabled", True))
@@ -283,6 +298,23 @@ class FastPathEngine:
         started = time.perf_counter()
         key = (member.id, session_id or 0)
         now = time.monotonic()
+
+        # 前置拦截：否定/撤销/安防指令绝不进执行解析，落慢路径理解完整语义。
+        # 斜杠命令是结构化显式指令，不拦截。
+        if not text.strip().startswith("/"):
+            blocked = detect_negation(text, self._lexicon_words("negation_words"))
+            if blocked is not None:
+                self._pending.pop(key, None)
+                self._counters[f"intercepted_{blocked.kind}"] += 1
+                self._fallback_reasons[f"intercepted_{blocked.kind}"] += 1
+                logger.info(
+                    "fast_path.intercepted",
+                    kind=blocked.kind,
+                    marker=blocked.marker,
+                    text=text[:80],
+                )
+                return None
+
         states = await self._states()
         resolver = EntityResolver(self._aliases, getattr(self._adapter, "registry", None))
         view_patterns = await self._view_patterns(member)
@@ -372,6 +404,23 @@ class FastPathEngine:
             )
             return self._finish(result, started)
 
+        # 时间限定：解析器处理不了的时间表达（明天/每天/睡前/半小时后等）
+        # 整句落慢路径；能处理的（X分钟后/X点/时段）先走定时层，
+        # 定时解析失败也不退回立即执行层，避免「半小时后关空调」被立即关机。
+        time_markers = (
+            [] if text.strip().startswith("/") else detect_time_markers(text, self._lexicon_words("time_words"))
+        )
+        if any(not marker.schedulable for marker in time_markers):
+            self._counters["intercepted_time"] += 1
+            self._fallback_reasons["intercepted_time"] += 1
+            logger.info(
+                "fast_path.intercepted",
+                kind="time",
+                marker=",".join(marker.marker for marker in time_markers),
+                text=text[:80],
+            )
+            return None
+
         spec = parse_schedule(text)
         if spec is not None:
             logger.info(
@@ -388,6 +437,39 @@ class FastPathEngine:
             if result is not None:
                 return self._finish(result, started)
             self._counters["schedule_unresolved"] += 1
+        if time_markers:
+            # 带时间限定但定时层没接住：落慢路径，绝不立即执行
+            self._counters["intercepted_time"] += 1
+            self._fallback_reasons["intercepted_time"] += 1
+            logger.info(
+                "fast_path.intercepted",
+                kind="time_unresolved",
+                marker=",".join(marker.marker for marker in time_markers),
+                text=text[:80],
+            )
+            return None
+
+        # 多设备并列：打开客厅灯和卧室灯 / 客厅和卧室的灯都关掉
+        multi = await self._try_multi_device(
+            member, text, states, resolver, view_patterns, settings, key
+        )
+        if multi is not None:
+            return self._finish(multi, started)
+        normalized_text = normalize(text)
+        if (
+            any(sep in normalized_text for sep in ("和", "与", "、"))
+            and any(
+                verb in normalized_text
+                for verb in ("打开", "开启", "关闭", "关掉", "开", "关")
+            )
+            and not any(
+                hint in normalized_text for hint in ("多少", "吗", "状态", "几度")
+            )
+        ):
+            # 并列控制句没解析全：整句落慢路径，绝不让旧文法只执行其中一台
+            self._counters["intercepted_multi"] += 1
+            self._fallback_reasons["intercepted_multi"] += 1
+            return None
 
         if self._voice is not None and settings.get("voice_enabled", True):
             try:
@@ -421,7 +503,7 @@ class FastPathEngine:
                 )
                 return self._finish(result, started)
             # 情感类主观感受兜底：无匹配场景时按情感词映射设备动作
-            feeling = match_emotional(text)
+            feeling = match_emotional(text, self._lexicon_words("feeling_words"))
             if feeling is not None:
                 emotional_actions = build_emotional_actions(
                     feeling, states, resolver, view_patterns
@@ -458,6 +540,48 @@ class FastPathEngine:
         return self._finish(result, started) if result is not None else None
 
     async def test(self, text: str, member) -> dict[str, Any]:
+        if not text.strip().startswith("/"):
+            blocked = detect_negation(text, self._lexicon_words("negation_words"))
+            markers = detect_time_markers(text, self._lexicon_words("time_words"))
+            if blocked is not None or any(
+                not marker.schedulable for marker in markers
+            ):
+                kind = blocked.kind if blocked else "time"
+                marker = (
+                    blocked.marker
+                    if blocked
+                    else ",".join(item.marker for item in markers)
+                )
+                return {
+                    "text": text,
+                    "route": "slow_path",
+                    "intercept": {"kind": kind, "marker": marker},
+                    "scene_rule": None,
+                    "voice": None,
+                    "intent": None,
+                }
+            if markers:
+                spec = parse_schedule(text)
+                return {
+                    "text": text,
+                    "route": "fast_path" if spec is not None else "slow_path",
+                    "intercept": {
+                        "kind": "time",
+                        "marker": ",".join(item.marker for item in markers),
+                    },
+                    "schedule": (
+                        {
+                            "kind": spec.kind,
+                            "summary": spec.summary,
+                            "action_text": spec.action_text,
+                        }
+                        if spec is not None
+                        else None
+                    ),
+                    "scene_rule": None,
+                    "voice": None,
+                    "intent": None,
+                }
         states = await self._states()
         resolver = EntityResolver(self._aliases, getattr(self._adapter, "registry", None))
         view_patterns = await self._view_patterns(member)
@@ -504,7 +628,7 @@ class FastPathEngine:
         if intent is None:
             payload["intent"] = None
             emotional: dict[str, Any] | None = None
-            feeling = match_emotional(text)
+            feeling = match_emotional(text, self._lexicon_words("feeling_words"))
             if feeling is not None:
                 actions = build_emotional_actions(
                     feeling, states, resolver, view_patterns
@@ -822,6 +946,132 @@ class FastPathEngine:
         if spec.kind == "relative":
             return f"已设置定时：{spec.summary}后{spec.action_text or '执行'}。"
         return f"已设置定时：{spec.summary} {spec.action_text or '执行'}。"
+
+    # ---------- 多设备并列 ----------
+
+    async def _try_multi_device(
+        self,
+        member,
+        text: str,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+        key: tuple[int, int],
+    ) -> RouteResult | None:
+        """「打开客厅灯和卧室灯」「客厅和卧室的灯都关掉」类并列开关。
+
+        只做同动作并列：每个分段必须唯一解析，任一分段拿不准就整句落慢路径，
+        不部分执行。不同动作的复合句（关灯然后开空调）不在此处理。
+        """
+        from app.fastpath.grammar import DOMAIN_WORDS, service_for
+
+        normalized = normalize(text)
+        if not any(sep in normalized for sep in ("和", "与", "、")):
+            return None
+        if any(word in normalized for word in ("然后", "同时", "顺便", "并且")):
+            return None
+
+        verbs = (
+            ("打开", "on"), ("开启", "on"), ("启动", "on"), ("拉开", "on"),
+            ("关闭", "off"), ("关掉", "off"), ("关上", "off"), ("熄灭", "off"),
+            ("开", "on"), ("关", "off"),
+        )
+        op: str | None = None
+        body = normalized
+        for verb, verb_op in verbs:
+            if body.startswith(verb):
+                op, body = verb_op, body[len(verb):]
+                break
+            if body.endswith(verb) and len(body) > len(verb):
+                op, body = verb_op, body[: -len(verb)]
+                break
+        if op is None:
+            return None
+        body = body.removesuffix("都").removesuffix("一起").removesuffix("全部")
+        body = body.replace("都", "") if body.endswith("都") else body
+
+        segments = [
+            segment.strip().removesuffix("的")
+            for segment in re_split_multi(body)
+            if segment.strip()
+        ]
+        if len(segments) < 2 or len(segments) > 6:
+            return None
+        # 共享后缀：「客厅和卧室的灯」→ 客厅 / 卧室灯，给缺域词的分段补上
+        domain_word = ""
+        for _, words in DOMAIN_WORDS:
+            for word in words:
+                if segments[-1].endswith(word):
+                    domain_word = word
+        entities: list[EntityRef] = []
+        seen: set[str] = set()
+        for segment in segments:
+            candidate = segment
+            if domain_word and not candidate.endswith(domain_word):
+                candidate = candidate + domain_word
+            resolution = resolver.resolve(
+                candidate,
+                None,
+                states,
+                member=member,
+                view_patterns=view_patterns,
+                want_control=True,
+            )
+            if resolution.status != "ok" or len(resolution.entities) != 1:
+                return None
+            ref = resolution.entities[0]
+            if ref.entity_id in seen:
+                continue
+            seen.add(ref.entity_id)
+            entities.append(ref)
+        if len(entities) < 2:
+            return None
+
+        actions: list[dict[str, Any]] = []
+        for ref in entities:
+            _, service = service_for(op, ref.domain)
+            if not service:
+                return None
+            actions.append(
+                {
+                    "domain": ref.domain,
+                    "service": service,
+                    "entity_id": ref.entity_id,
+                    "data": {},
+                }
+            )
+        if not self._allow_rate(
+            member.id, int(settings["member_rate_limit_per_minute"])
+        ):
+            self._counters["rate_limited"] += 1
+            return RouteResult(status="denied", reply="操作太频繁了，请稍后再试。")
+        guard = await self._guard.check(
+            actions, member=member, source="chat_fast_path"
+        )
+        intent = ParsedIntent(kind="control", op=op, original=text)
+        if not guard.passed:
+            reason = "; ".join(guard.reasons)[:300]
+            await self._audit(
+                member,
+                "fast_path.denied",
+                target=text[:80],
+                detail={"reasons": guard.reasons, "actions": actions},
+            )
+            self._counters["denied"] += 1
+            return RouteResult(
+                status="denied",
+                reply=f"该操作被安全策略拦截：{reason}",
+                actions=actions,
+            )
+        if guard.requires_confirm:
+            return await self._proposal(member, intent, guard)
+        names = "、".join(ref.name for ref in entities)
+        reply = f"已{'打开' if op == 'on' else '关闭'}{names}。"
+        self._counters["multi_device"] += 1
+        return await self._execute(
+            member, intent, guard.actions, key, entities, reply=reply
+        )
 
     # ---------- 控制 ----------
 

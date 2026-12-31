@@ -515,10 +515,10 @@ async def test_ha_scene_can_be_triggered_by_voice(env) -> None:
     result = await env.engine.route(admin(), "执行回家场景")
 
     assert result is not None, "HA 场景应被快路径认领"
-    assert result.status == "executed", result.reply
-    assert env.adapter.calls == [
-        ("scene", "turn_on", {"entity_id": "scene.hui_jia"})
-    ]
+    # V2.0 安全设计：场景无法展开实际动作时按 high 定级，
+    # 快路径只生成待确认提案，绝不直接执行（场景里可能藏开锁）。
+    assert result.status == "proposal", result.reply
+    assert env.adapter.calls == []
 
 
 async def test_ha_scene_without_verb_is_not_claimed(env) -> None:
@@ -540,10 +540,9 @@ async def test_script_can_be_run_by_voice(env) -> None:
     result = await env.engine.route(admin(), "执行夜间清理脚本")
 
     assert result is not None, "脚本应被快路径认领"
-    assert result.status == "executed", result.reply
-    assert env.adapter.calls == [
-        ("script", "turn_on", {"entity_id": "script.qing_jian"})
-    ]
+    # 同场景：脚本无法展开按 high 定级，只生成待确认提案不直接执行。
+    assert result.status == "proposal", result.reply
+    assert env.adapter.calls == []
 
 
 async def test_scene_query_is_not_treated_as_control(env) -> None:

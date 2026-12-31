@@ -220,8 +220,6 @@ def parse_intent(text: str) -> ParsedIntent | None:
         return None
     if len(text) > 64:
         return None
-    if any(word in text for word in RELATIVE_WORDS):
-        return None
     if any(word in text for word in MULTI_WORDS):
         return None
 
@@ -233,9 +231,13 @@ def parse_intent(text: str) -> ParsedIntent | None:
     if header is not None:
         return header
 
+    # 特殊句式（媒体/锁）先于相对词拦截：「音量大一点」是明确指令，不是相对调节残句
     special = _parse_special(text, original)
     if special is not None:
         return special
+
+    if any(word in text for word in RELATIVE_WORDS):
+        return None
 
     return _parse_generic(text, original)
 
@@ -333,9 +335,41 @@ def _parse_special(text: str, original: str) -> ParsedIntent | None:
             target=target,
             original=original,
         )
+    # 媒体控制：静音/切歌/播放/音量相对调节。目标为空时由解析器按域找设备，
+    # 多台媒体设备时走澄清，不静默乱选。
+    media_actions = (
+        ("取消静音", "unmute", "volume_mute", {"is_volume_muted": False}),
+        ("解除静音", "unmute", "volume_mute", {"is_volume_muted": False}),
+        ("恢复声音", "unmute", "volume_mute", {"is_volume_muted": False}),
+        ("静音", "mute", "volume_mute", {"is_volume_muted": True}),
+        ("下一首", "next", "media_next_track", {}),
+        ("下一曲", "next", "media_next_track", {}),
+        ("上一首", "previous", "media_previous_track", {}),
+        ("上一曲", "previous", "media_previous_track", {}),
+        ("音量调大", "volume_up", "volume_up", {}),
+        ("音量大一点", "volume_up", "volume_up", {}),
+        ("声音大一点", "volume_up", "volume_up", {}),
+        ("大声一点", "volume_up", "volume_up", {}),
+        ("音量调小", "volume_down", "volume_down", {}),
+        ("音量小一点", "volume_down", "volume_down", {}),
+        ("声音小一点", "volume_down", "volume_down", {}),
+        ("小声一点", "volume_down", "volume_down", {}),
+    )
+    for phrase, op, service, data in media_actions:
+        if phrase in text:
+            target = _clean_target(text.replace(phrase, ""))
+            return ParsedIntent(
+                kind="control",
+                op=op,
+                domain="media_player",
+                service=service,
+                target=target,
+                data=dict(data),
+                original=original,
+            )
     if "暂停" in text:
-        domain = detect_domain(text)
-        target = _clean_target(text.replace("暂停", ""))
+        domain = detect_domain(text) or "media_player"
+        target = _clean_target(text.replace("暂停", "").replace("播放", ""))
         return ParsedIntent(
             kind="control",
             op="pause",
@@ -344,10 +378,10 @@ def _parse_special(text: str, original: str) -> ParsedIntent | None:
             target=target,
             original=original,
         )
-    if "继续播放" in text or "开始播放" in text:
+    if "继续播放" in text or "开始播放" in text or text.endswith("播放"):
         domain = detect_domain(text) or "media_player"
         target = _clean_target(
-            text.replace("继续播放", "").replace("开始播放", "")
+            text.replace("继续播放", "").replace("开始播放", "").removesuffix("播放")
         )
         return ParsedIntent(
             kind="control",

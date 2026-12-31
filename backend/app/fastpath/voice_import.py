@@ -21,12 +21,18 @@ def load_seed_entries(path: Path = SEED_PATH) -> list[LexiconEntry]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     entries: list[LexiconEntry] = []
     for lexicon, body in payload.items():
-        for term in body.get("terms", []):
+        terms = body.get("terms", [])
+        # terms 支持两种形态：列表（canonical=词库名）或
+        # {说法: canonical}（否定/时间/感受子库需要语义分类）。
+        items = terms.items() if isinstance(terms, dict) else (
+            (term, lexicon) for term in terms
+        )
+        for term, canonical in items:
             entries.append(
                 LexiconEntry(
                     lexicon=lexicon,
                     term=term,
-                    canonical=lexicon,
+                    canonical=canonical,
                     alias=term,
                     entry_type=1,
                     source="pdf",
