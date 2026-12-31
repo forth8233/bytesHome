@@ -13,6 +13,7 @@ from app.fastpath.capabilities import (
     DeviceCapability,
     FunctionSpec,
     build_capability,
+    normalize_device_type,
     normalize_function,
 )
 from app.fastpath.entities import AliasRecord, EntityRef, EntityResolver
@@ -27,8 +28,8 @@ DOMAIN_TYPE_HINTS = {
     "灯光": "light",
     "灯": "light",
     "空调": "AC",
-    "地暖": "heating",
-    "暖气": "heating",
+    "地暖": "floorHeating",
+    "暖气": "floorHeating",
     "新风": "freshAir",
     "换气": "freshAir",
     "窗帘": "curtain",
@@ -36,11 +37,11 @@ DOMAIN_TYPE_HINTS = {
     "百叶窗": "curtain",
     "窗户": "window",
     "电视": "tv",
-    "音箱": "media",
-    "音响": "media",
-    "音乐": "media",
-    "风扇": "freshAir",
-    "电扇": "freshAir",
+    "音箱": "speaker",
+    "音响": "speaker",
+    "音乐": "speaker",
+    "风扇": "fan",
+    "电扇": "fan",
     "加湿器": "humidifier",
     "加湿": "humidifier",
     "除湿机": "dehumidifier",
@@ -57,7 +58,7 @@ DOMAIN_PREFERENCE = {
     "climate": ("targetTemp", "mode", "speed", "status"),
     "water_heater": ("targetTemp", "mode", "status"),
     "cover": ("position", "angle", "status"),
-    "media_player": ("volume", "source", "playback", "upDown", "mute", "stop", "status"),
+    "media_player": ("volume", "source", "playback", "track", "mute", "stop", "status"),
     "fan": ("speed", "mode", "status"),
     "humidifier": ("targetHumidity", "mode", "status"),
     "switch": ("systemSwitch", "status"),
@@ -77,20 +78,20 @@ DEFAULT_FUNCTIONS = {
         "colorTemp",
     ),
     "state": ("systemSwitch", "status"),
-    "query": ("status", "value", "fault"),
+    "query": ("status", "value", "faultCode"),
 }
 
 MODE_SYNONYMS = {
     "cool": ("cool", "制冷"),
     "heat": ("heat", "制热"),
-    "dehum": ("dry", "dehumidify", "除湿"),
+    "dry": ("dry", "dehumidify", "除湿"),
     "vent": ("fan_only", "fan", "vent", "送风", "通风"),
     "auto": ("auto", "自动"),
-    "sleepmode": ("sleep", "睡眠"),
+    "sleep": ("sleep", "睡眠"),
     "energysaving": ("eco", "energy_saving", "节能"),
     "refreshing": ("refreshing", "清爽"),
     "freshair": ("fresh_air", "新风"),
-    "freshairdehum": ("fresh_air_dry", "新风除湿"),
+    "freshairdry": ("fresh_air_dry", "新风除湿"),
     "freshairvent": ("fresh_air_vent", "新风通风"),
 }
 
@@ -98,7 +99,7 @@ SOURCE_SYNONYMS = {
     "aux": ("aux", "aux输入"),
     "mp3": ("mp3", "mp3音乐"),
     "local": ("local", "本地音乐", "本地"),
-    "netmusic": ("net_music", "网络音乐", "网络"),
+    "networkmusic": ("net_music", "网络音乐", "网络"),
     "bluetooth": ("bluetooth", "蓝牙"),
     "tv": ("tv", "电视"),
 }
@@ -875,7 +876,7 @@ class VoiceParser:
         for key, device_type in DOMAIN_TYPE_HINTS.items():
             types.setdefault(normalize_voice(key), device_type)
         for key, device_type in types.items():
-            combined.append((key, "type", device_type))
+            combined.append((key, "type", normalize_device_type(device_type)))
 
         match = self._find_combined(text, spans, combined)
         if match is None:
@@ -1268,7 +1269,7 @@ class VoiceParser:
         elif slots.enum:
             slots.op = "state"
             slots.kind = "control"
-        elif slots.function in ("status", "fault", "value"):
+        elif slots.function in ("status", "faultCode", "value"):
             slots.kind = "query"
             slots.op = "query"
             slots.query = True
@@ -1362,7 +1363,7 @@ class VoiceParser:
         area_id = self._area_id_for_text(slots.area_text) if slots.area_text else None
         best: tuple[int, dict[str, Any]] | None = None
         for item in self._group_lists:
-            if item.get("device_type") not in (None, "", slots.device_type):
+            if normalize_device_type(str(item.get("device_type") or "")) not in ("", slots.device_type):
                 continue
             list_area = str(item.get("area_id") or "")
             list_floor = str(item.get("floor_id") or "")
@@ -1981,7 +1982,7 @@ class VoiceParser:
                 missing.append(target.name)
                 continue
             if spec is None:
-                for fallback in ("status", "value", "fault"):
+                for fallback in ("status", "value", "faultCode"):
                     if target.capability.supports(fallback):
                         spec = target.capability.spec(fallback)
                         break
@@ -2033,7 +2034,7 @@ class VoiceParser:
     def _single_query_reply(self, target: VoiceEntity, spec: FunctionSpec) -> str:
         place = _place(target)
         prefix = f"查询到：{place}的{target.name}" if place else f"查询到：{target.name}"
-        if spec.name not in ("status", "systemSwitch", "value", "fault"):
+        if spec.name not in ("status", "systemSwitch", "value", "faultCode"):
             label = FUNCTION_LABELS.get(spec.name, spec.name)
             value = self._value_text(target, spec.name)
             if not value:
@@ -2046,13 +2047,13 @@ class VoiceParser:
             return self._light_query_reply(target, prefix)
         if dtype == "AC":
             return self._climate_query_reply(target, prefix)
-        if dtype == "heating":
+        if dtype == "floorHeating":
             return self._heating_query_reply(target, prefix)
         if dtype == "freshAir":
             return self._air_query_reply(target, prefix)
-        if dtype in ("media", "tv"):
+        if dtype in ("speaker", "tv"):
             return self._media_query_reply(target, prefix)
-        if dtype == "envSensor":
+        if dtype == "environmentSensor":
             return self._sensor_query_reply(target, prefix)
         return self._status_query_reply(target, prefix)
 
@@ -2226,7 +2227,7 @@ class VoiceParser:
         if explicit:
             if capability.supports(explicit):
                 return [explicit]
-            if explicit in ("coolTemp", "warmTemp") and capability.supports("colorTemp"):
+            if explicit in ("coolWhite", "warmWhite") and capability.supports("colorTemp"):
                 return ["colorTemp"]
             return []
         candidates = list(dict.fromkeys(slots.candidates))

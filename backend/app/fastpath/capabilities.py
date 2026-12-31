@@ -14,9 +14,31 @@ DEFAULT_STEPS = {
     "targetHumidity": 5.0,
 }
 
-# 旧词库/旧配置把窗帘行程叫 course，现统一为 position（与 HA cover 的
-# current_position/set_cover_position 对齐）；导入与查询时自动映射兼容。
-FUNCTION_ALIASES = {"course": "position"}
+# 旧词库/旧配置的不准确功能名，导入与查询时自动映射兼容：
+# course（窗帘行程）→position（HA cover current_position/set_cover_position）；
+# coolTemp/warmTemp（冷光/暖光是双色混光百分比、不是温度）→coolWhite/warmWhite；
+# upDown（上一曲/下一曲）→track（HA media_next_track/media_previous_track）；
+# fault（故障码）→faultCode。
+FUNCTION_ALIASES = {
+    "course": "position",
+    "coolTemp": "coolWhite",
+    "warmTemp": "warmWhite",
+    "upDown": "track",
+    "fault": "faultCode",
+}
+
+# 旧设备类型名的兼容映射：缩写展开（secu/env）、音箱不是泛称 media、
+# 地暖不是泛称 heating。旧词库/旧群控配置导入时自动映射。
+DEVICE_TYPE_ALIASES = {
+    "secuSensor": "securitySensor",
+    "envSensor": "environmentSensor",
+    "media": "speaker",
+    "heating": "floorHeating",
+}
+
+
+def normalize_device_type(device_type: str) -> str:
+    return DEVICE_TYPE_ALIASES.get(device_type, device_type)
 
 
 def normalize_function(function: str) -> str:
@@ -30,19 +52,19 @@ FUNCTION_LABELS = {
     "mode": "模式",
     "speed": "风速",
     "targetTemp": "温度",
-    "coolTemp": "冷光",
-    "warmTemp": "暖光",
+    "coolWhite": "冷光",
+    "warmWhite": "暖光",
     "targetHumidity": "湿度",
     "position": "行程",
     "angle": "角度",
     "volume": "音量",
     "source": "音源",
     "playback": "播放控制",
-    "upDown": "切歌",
+    "track": "切歌",
     "mute": "静音",
     "stop": "播放控制",
     "status": "状态",
-    "fault": "故障码",
+    "faultCode": "故障码",
     "value": "数值",
     "systemSwitch": "系统开关",
 }
@@ -50,11 +72,12 @@ FUNCTION_LABELS = {
 DEVICE_TYPE_LABELS = {
     "light": "灯光",
     "AC": "空调",
-    "heating": "地暖",
+    "floorHeating": "地暖",
     "freshAir": "新风",
     "curtain": "窗帘",
     "window": "窗户",
-    "media": "多媒体",
+    "speaker": "音箱",
+    "fan": "风扇",
     "tv": "电视",
     "humidifier": "加湿器",
     "dehumidifier": "除湿机",
@@ -62,8 +85,8 @@ DEVICE_TYPE_LABELS = {
     "smartLock": "智能锁",
     "switch": "开关",
     "cleaning": "清洁设备",
-    "envSensor": "环境传感",
-    "secuSensor": "安防传感",
+    "environmentSensor": "环境传感",
+    "securitySensor": "安防传感",
     "fireSensor": "消防传感",
     "cooking": "厨电",
     "furniture": "家私",
@@ -73,8 +96,8 @@ DEVICE_TYPE_LABELS = {
 DEVICE_TYPE_BY_DOMAIN = {
     "light": "light",
     "cover": "curtain",
-    "media_player": "media",
-    "fan": "freshAir",
+    "media_player": "speaker",
+    "fan": "fan",
     "humidifier": "humidifier",
     "lock": "smartLock",
     "switch": "switch",
@@ -100,15 +123,15 @@ CONTROLLABLE_DOMAINS = {
 }
 
 SENSOR_TYPES = {
-    "temperature": "envSensor",
-    "humidity": "envSensor",
-    "illuminance": "envSensor",
-    "co2": "envSensor",
-    "pm25": "envSensor",
-    "motion": "secuSensor",
-    "occupancy": "secuSensor",
-    "door": "secuSensor",
-    "window": "secuSensor",
+    "temperature": "environmentSensor",
+    "humidity": "environmentSensor",
+    "illuminance": "environmentSensor",
+    "co2": "environmentSensor",
+    "pm25": "environmentSensor",
+    "motion": "securitySensor",
+    "occupancy": "securitySensor",
+    "door": "securitySensor",
+    "window": "securitySensor",
     "smoke": "fireSensor",
     "gas": "fireSensor",
     "moisture": "fireSensor",
@@ -423,8 +446,8 @@ def _media_functions(state: dict[str, Any]) -> dict[str, FunctionSpec]:
     functions["stop"] = FunctionSpec(
         name="stop", kind="action", values=("pause", "stop")
     )
-    functions["upDown"] = FunctionSpec(
-        name="upDown", kind="action", values=("previous", "next")
+    functions["track"] = FunctionSpec(
+        name="track", kind="action", values=("previous", "next")
     )
     functions["mute"] = FunctionSpec(
         name="mute", kind="action", values=("mute", "unmute")
@@ -517,8 +540,8 @@ def _sensor_functions(state: dict[str, Any], domain: str) -> dict[str, FunctionS
         "door",
         "window",
     ):
-        functions["fault"] = FunctionSpec(
-            name="fault", kind="state", attribute="state", readonly=True
+        functions["faultCode"] = FunctionSpec(
+            name="faultCode", kind="state", attribute="state", readonly=True
         )
     if attributes.get("device_class") == "temperature" and unit != "°C":
         functions["value"] = replace(functions["value"], unit=unit or "°C")
@@ -535,7 +558,7 @@ def device_type_for(
 
     if domain == "climate":
         if any(word in label for word in ("地暖", "暖气")):
-            return "heating"
+            return "floorHeating"
         if any(word in label for word in ("新风", "换气")):
             return "freshAir"
         return "AC"
@@ -544,11 +567,11 @@ def device_type_for(
             return "curtain"
         return "window" if "窗" in label else "curtain"
     if domain == "media_player":
-        return "tv" if "电视" in label or device_class == "tv" else "media"
+        return "tv" if "电视" in label or device_class == "tv" else "speaker"
     if domain == "humidifier":
         return "dehumidifier" if "除湿" in label else "humidifier"
     if domain in ("sensor", "binary_sensor"):
-        return SENSOR_TYPES.get(device_class, "envSensor")
+        return SENSOR_TYPES.get(device_class, "environmentSensor")
     mapping = DEVICE_TYPE_BY_DOMAIN.get(domain)
     if mapping:
         return mapping
@@ -612,14 +635,16 @@ def _apply_profile(
 ) -> dict[str, FunctionSpec]:
     result = dict(functions)
     for name in profile.get("disabled") or ():
-        result.pop(str(name), None)
+        result.pop(normalize_function(str(name)), None)
     for name, step in (profile.get("steps") or {}).items():
+        name = normalize_function(str(name))
         if name in result:
             try:
                 result[name] = replace(result[name], step=float(step))
             except (TypeError, ValueError):
                 continue
     for name, bounds in (profile.get("ranges") or {}).items():
+        name = normalize_function(str(name))
         if name not in result or not isinstance(bounds, (list, tuple)) or len(bounds) != 2:
             continue
         try:
@@ -634,4 +659,4 @@ def _apply_profile(
 
 
 def device_type_override(profile_type: str | None) -> str | None:
-    return profile_type or None
+    return normalize_device_type(profile_type) if profile_type else None

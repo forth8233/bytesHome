@@ -115,8 +115,37 @@ def split_aliases(value: Any) -> list[str]:
     return result
 
 
-# 旧词库窗帘行程标识 course，导入时映射为 position 兼容。
-_FUNCTION_ALIASES = {"course": "position"}
+# 旧词库不准确标识，导入时映射为新名兼容（与 capabilities 的别名表一致）：
+# course→position、coolTemp/warmTemp→coolWhite/warmWhite、upDown→track、
+# fault→faultCode。
+_FUNCTION_ALIASES = {
+    "course": "position",
+    "coolTemp": "coolWhite",
+    "warmTemp": "warmWhite",
+    "upDown": "track",
+    "fault": "faultCode",
+}
+
+# 旧设备类型名：缩写展开、音箱 media→speaker、地暖 heating→floorHeating。
+_DEVICE_TYPE_ALIASES = {
+    "secuSensor": "securitySensor",
+    "envSensor": "environmentSensor",
+    "media": "speaker",
+    "heating": "floorHeating",
+}
+
+# 旧枚举值：缩写/词性不准的展开为 HA 常用值或准确名词。
+_ENUM_ALIASES = {
+    "dehum": "dry",
+    "freshAirDehum": "freshAirDry",
+    "sleepMode": "sleep",
+    "static": "noMotion",
+    "leakage": "leak",
+    "vibrating": "vibration",
+    "inHome": "home",
+    "awayHome": "away",
+    "netMusic": "networkMusic",
+}
 
 
 def split_functions(value: Any) -> tuple[str, ...]:
@@ -137,8 +166,12 @@ def _canonical(
         return identifier or term
     if lexicon in ("areaName", "sceneName", "deviceName"):
         return term
-    if lexicon in ("function", "enum", "deviceType"):
+    if lexicon == "function":
         return _FUNCTION_ALIASES.get(identifier, identifier) or term
+    if lexicon == "deviceType":
+        return _DEVICE_TYPE_ALIASES.get(identifier, identifier) or term
+    if lexicon == "enum":
+        return _ENUM_ALIASES.get(identifier, identifier) or term
     if lexicon == "unit":
         return term if identifier in ("", "model") else identifier
     if lexicon == "max":

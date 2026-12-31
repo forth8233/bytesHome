@@ -238,9 +238,9 @@ def build_emotional_actions(
         heaters = _resolve_domain_all(resolver, "climate", states, view_patterns, room=feeling.room)
         switches = _resolve_domain_all(resolver, "switch", states, view_patterns, room=feeling.room)
         if kind == "cold":
-            climate_ok = [_dev for _dev in heaters if device_type_for(_dev.entity_id, states.get(_dev.entity_id), _dev.name) in ("heating", "freshAir")] or heaters
+            climate_ok = [_dev for _dev in heaters if device_type_for(_dev.entity_id, states.get(_dev.entity_id), _dev.name) in ("floorHeating", "freshAir")] or heaters
             # 有地暖优先；否则空调制热
-            preferred = _pick_entity(climate_ok, states, preferred_device_types=("heating",))
+            preferred = _pick_entity(climate_ok, states, preferred_device_types=("floorHeating",))
             if not preferred:
                 preferred = climate_ok
             if preferred:

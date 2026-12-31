@@ -254,3 +254,50 @@ def test_old_course_lexicon_maps_to_position():
     assert capability.supports("course")  # 兼容别名
     assert capability.spec("course").service == "set_cover_position"
     assert capability.spec("course").field == "position"
+
+
+def test_identifier_audit_renames_and_legacy_aliases():
+    # 2026-12-31 标识符审查：不准确旧名导入映射新名，能力查询兼容旧名。
+    from app.fastpath.capabilities import (
+        build_capability,
+        device_type_for,
+        normalize_device_type,
+        normalize_function,
+    )
+    from app.fastpath.voice_lexicon import parse_row, split_functions
+
+    assert split_functions("brightness,coolTemp,warmTemp,upDown") == (
+        "brightness",
+        "coolWhite",
+        "warmWhite",
+        "track",
+    )
+    assert parse_row(["功能名称", "冷光", None, "coolTemp", None, 1])[0].canonical == "coolWhite"
+    assert parse_row(["功能名称", "故障码", None, "fault", None, 1])[0].canonical == "faultCode"
+    assert parse_row(["设备类型", "音箱", None, "media", None, 1])[0].canonical == "speaker"
+    assert parse_row(["设备类型", "地暖", None, "heating", None, 1])[0].canonical == "floorHeating"
+    assert parse_row(["设备类型", "安防传感", None, "secuSensor", None, 1])[0].canonical == "securitySensor"
+    assert parse_row(["枚举值", "除湿", "mode", "dehum", None, 1])[0].canonical == "dry"
+    assert parse_row(["枚举值", "睡眠", "mode", "sleepMode", None, 1])[0].canonical == "sleep"
+    assert parse_row(["枚举值", "无人移动", None, "static", None, 1])[0].canonical == "noMotion"
+    assert parse_row(["单位", "档", "speed", "model", None, 1])[0].canonical == "档"
+    assert normalize_function("upDown") == "track"
+    assert normalize_device_type("envSensor") == "environmentSensor"
+
+    media = build_capability(
+        "media_player.living",
+        {"state": "playing", "attributes": {"volume_level": 0.5, "friendly_name": "客厅音箱"}},
+    )
+    assert media.device_type == "speaker"
+    assert media.supports("track")
+    assert media.supports("upDown")  # 兼容别名
+    fan = build_capability("fan.bedroom", {"state": "on", "attributes": {"percentage": 50}})
+    assert fan.device_type == "fan"  # 风扇不再冒充新风 freshAir
+    assert device_type_for("climate.floor", {"state": "heat", "attributes": {"friendly_name": "客厅地暖"}}) == "floorHeating"
+    sensor = build_capability(
+        "binary_sensor.door",
+        {"state": "off", "attributes": {"device_class": "door"}},
+    )
+    assert sensor.device_type == "securitySensor"
+    assert sensor.supports("faultCode")
+    assert sensor.supports("fault")
