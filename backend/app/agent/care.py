@@ -21,6 +21,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.models import AuditLog
+from app.core.timeutil import dedupe_cutoff_utc, local_to_utc_naive
 from app.services.audit import add_audit
 
 logger = structlog.get_logger(__name__)
@@ -100,19 +101,22 @@ class ChannelNotifierAdapter:
         ok = bool(await self._notifier.notify_alert(
             member, entity_id=f"care.{kind}",
             suggestion=f"{title}：{message}", risk_level="high"))
-        return {"sent": ok, "delivered": ok,
+        # IM 发送成功只证明平台接收，不证明用户已收到：delivered 保持 False，
+        # 生命周期以 sent 状态等待 ack，超时升级（不假装送达）。
+        return {"sent": ok, "delivered": False,
                 "reason": "" if ok else "独立通道发送失败/成员未绑定渠道"}
 
 
 def _normalize_result(raw: Any) -> dict[str, Any]:
     if isinstance(raw, dict):
         sent = bool(raw.get("sent", raw.get("delivered", False)))
-        delivered = bool(raw.get("delivered", sent))
+        delivered = bool(raw.get("delivered", False))
         return {"sent": sent, "delivered": delivered,
                 "unavailable": bool(raw.get("unavailable")),
                 "reason": str(raw.get("reason") or "")}
     ok = bool(raw)
-    return {"sent": ok, "delivered": ok, "unavailable": False,
+    # bool 只证明发送被接受，不证明送达
+    return {"sent": ok, "delivered": False, "unavailable": False,
             "reason": "" if ok else "通道返回失败"}
 
 
@@ -431,7 +435,7 @@ class CareService:
                         select(AuditLog.id).where(
                             AuditLog.action == "care.shadow_judgement",
                             AuditLog.target == target,
-                            AuditLog.created_at >= now - timedelta(minutes=30),
+                            AuditLog.created_at >= dedupe_cutoff_utc(now, timedelta(minutes=30)),
                         ).limit(1))
                     if recent is None:
                         add_audit(
@@ -468,7 +472,7 @@ class CareService:
             state = await self.start_event(event, contacts, now=now,
                                            config=cfg)
             states.append(state)
-            delivered += 1 if state.get("status") == "delivered" \
+            delivered += 1 if state.get("status") in ("sent", "delivered") \
                 and not state.get("already_active") else 0
         return {"mode": "active", "sent": delivered, "delivered": delivered,
                 "escalated": False, "states": states,

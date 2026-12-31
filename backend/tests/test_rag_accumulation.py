@@ -428,7 +428,7 @@ async def test_aggregate_creates_rag_accumulation_proposal(accum_config, _clean_
     assert p.entity_id == ""
     assert p.status == "pending"
     assert p.entity_id == ""
-    assert p.member_id is None
+    assert p.member_id is not None  # 归属确认人/候选成员，系统提案限 admin
     actions = json.loads(p.actions_json)
     assert len(actions) == 1
     assert actions[0]["kind"] == "rag_entry"

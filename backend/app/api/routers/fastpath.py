@@ -10,6 +10,7 @@ from sqlalchemy import delete, select
 
 from app.api.deps import AdminUser, ConfigDep, CurrentUser, DbSession
 from app.db.models import EntityAlias, IntentRule, IntentRuleVersion
+from app.fastpath.normalize import normalize
 from app.fastpath.rules import validate_phrases, validate_rule
 from app.services.audit import add_audit
 
@@ -336,6 +337,22 @@ async def rollback_rule(
     return _rule_out(row)
 
 
+
+async def _alias_conflict(session, alias: str, display_name: str,
+                          exclude_id: int | None = None) -> bool:
+    """归一化冲突校验：alias/display_name 归一后与任一存量重名即冲突。"""
+    wanted = {normalize(alias), normalize(display_name)} - {""}
+    if not wanted:
+        return False
+    rows = (await session.scalars(select(EntityAlias))).all()
+    for row in rows:
+        if exclude_id is not None and row.id == exclude_id:
+            continue
+        existing = {normalize(row.alias), normalize(row.display_name or "")}
+        if wanted & existing:
+            return True
+    return False
+
 @router.get("/aliases")
 async def list_aliases(
     _: AdminUser,
@@ -362,7 +379,7 @@ async def create_alias(
         raise HTTPException(
             status.HTTP_422_UNPROCESSABLE_ENTITY, "entity_id must look like domain.object_id"
         )
-    if await session.scalar(select(EntityAlias).where(EntityAlias.alias == payload.alias)):
+    if await _alias_conflict(session, payload.alias, payload.display_name):
         raise HTTPException(status.HTTP_409_CONFLICT, "alias already exists")
     row = EntityAlias(
         entity_id=payload.entity_id,
@@ -397,12 +414,8 @@ async def update_alias(
     row = await session.get(EntityAlias, alias_id)
     if row is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "alias not found")
-    duplicate = await session.scalar(
-        select(EntityAlias).where(
-            EntityAlias.alias == payload.alias, EntityAlias.id != alias_id
-        )
-    )
-    if duplicate:
+    if await _alias_conflict(session, payload.alias, payload.display_name,
+                             exclude_id=alias_id):
         raise HTTPException(status.HTTP_409_CONFLICT, "alias already exists")
     if "." not in payload.entity_id:
         raise HTTPException(
@@ -480,7 +493,7 @@ async def confirm_candidate(
     engine = getattr(request.app.state, "fast_path", None)
     if engine is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "fast path is not available")
-    if not engine.confirm_candidate(payload.phrase):
+    if not await engine.confirm_candidate_checked(payload.phrase, member=user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "candidate not found")
     return {"confirmed": True, "phrase": payload.phrase}
 
@@ -492,6 +505,6 @@ async def reject_candidate(
     engine = getattr(request.app.state, "fast_path", None)
     if engine is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "fast path is not available")
-    if not engine.reject_candidate(payload.phrase):
+    if not await engine.reject_candidate_checked(payload.phrase, member=user):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "candidate not found")
     return {"rejected": True, "phrase": payload.phrase}

@@ -278,6 +278,16 @@ class RagAccumulationService:
 
         picked.sort(key=lambda c: (c.frequency, c.confidence), reverse=True)
         picked = picked[:cap]
+        if not str(confirm_member_id):
+            # 未配置确认人：归属候选所属成员，其次首位管理员，避免无人能批/驳
+            confirm_member_id = next(
+                (c.member_id for c in picked if c.member_id), "") or ""
+            if not confirm_member_id:
+                async with self._session_factory() as session:
+                    confirm_member_id = await session.scalar(
+                        select(Member.id).where(
+                            Member.role == "admin", Member.enabled.is_(True))
+                        .order_by(Member.id).limit(1)) or ""
 
         actions: list[dict[str, Any]] = [
             {
@@ -319,16 +329,6 @@ class RagAccumulationService:
         )
         if outcome == "duplicate":
             return False
-        if proposal is not None and self._notify_fn is not None and str(confirm_member_id):
-            member = await self._get_member(int(confirm_member_id))
-            if member is not None:
-                try:
-                    await self._notify_fn(member, proposal)
-                except Exception:  # noqa: BLE001 - 推送失败不影响聚合结果
-                    logger.exception("rag.accumulate.notify_failed", proposal_id=proposal.get("id"))
-        # 提案创建完即发 SSE，让网页面板实时可见（create 本身不 publish）
-        if proposal is not None:
-            await self._proposals._publish("proposal.created", proposal)
         self._proposals._count("rag_accumulated")
         logger.info(
             "rag.accumulate.proposal_created",

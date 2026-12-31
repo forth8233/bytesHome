@@ -271,12 +271,15 @@ async def delete_ha_scene(
 @router.post("/ha/{entity_id}/activate")
 async def activate_ha_scene(
     entity_id: str, user: AdminUser, session: DbSession, adapter: HADep,
-    request: Request,
+    request: Request, confirm: bool = False,
 ) -> dict[str, Any]:
-    await _guarded_call(
+    pending = await _guarded_call(
         adapter, getattr(request.app.state, "action_guard", None),
         user=user, source="scene_api", domain="scene", service="turn_on",
-        entity_id=entity_id, data={"entity_id": entity_id})
+        entity_id=entity_id, data={"entity_id": entity_id},
+        request=request, confirm=confirm)
+    if pending is not None:
+        return pending
     add_audit(
         session,
         member_id=user.id,
@@ -290,12 +293,15 @@ async def activate_ha_scene(
 @router.post("/scripts/{entity_id}/activate")
 async def activate_script(
     entity_id: str, user: AdminUser, session: DbSession, adapter: HADep,
-    request: Request,
+    request: Request, confirm: bool = False,
 ) -> dict[str, Any]:
-    await _guarded_call(
+    pending = await _guarded_call(
         adapter, getattr(request.app.state, "action_guard", None),
         user=user, source="scene_api", domain="script", service="turn_on",
-        entity_id=entity_id, data={"entity_id": entity_id})
+        entity_id=entity_id, data={"entity_id": entity_id},
+        request=request, confirm=confirm)
+    if pending is not None:
+        return pending
     add_audit(
         session,
         member_id=user.id,
@@ -309,18 +315,44 @@ async def activate_script(
 async def _guarded_call(
     adapter: HAAdapter, guard: Any, *, user: Any, source: str, domain: str,
     service: str, entity_id: str, data: dict[str, Any],
-) -> None:
-    """场景/脚本激活必须经 ActionGuard（白名单、参数、成员权限），不再直连设备。"""
-    if guard is not None:
-        checked = await guard.check(
-            [{"domain": domain, "service": service,
-              "entity_id": entity_id, "data": data}],
-            member=user, source=source)
-        if not checked.passed:
-            raise HTTPException(
-                status.HTTP_403_FORBIDDEN,
-                "; ".join(checked.reasons)[:300] or "action guard rejected")
-    await _call(adapter, domain, service, data)
+    request: Any = None, confirm: bool = False,
+) -> dict[str, Any] | None:
+    """场景/脚本激活必须经 ActionGuard；guard 缺失拒绝（不直连设备）；
+    requires_confirm 时落提案待确认（显式 confirm=true 才直接执行）。"""
+    if guard is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                            "action guard unavailable")
+    action = {"domain": domain, "service": service,
+              "entity_id": entity_id, "data": data}
+    checked = await guard.check([action], member=user, source=source)
+    if not checked.passed:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            "; ".join(checked.reasons)[:300] or "action guard rejected")
+    if checked.requires_confirm and not confirm:
+        proposals = getattr(request.app.state, "proposal_service", None) \
+            if request is not None else None
+        if proposals is None:
+            raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
+                                "proposal service unavailable")
+        proposal, _reason = await proposals.create(
+            entity_id=entity_id, suggestion=f"激活 {entity_id}",
+            actions=checked.actions, member_id=user.id,
+            grade="L2b", source="scene_api")
+        return {"requires_confirm": True, "proposal": proposal}
+    for act in checked.actions:
+        payload = dict(act.get("data") or {})
+        if act.get("entity_id"):
+            payload["entity_id"] = act["entity_id"]
+        await _call(adapter, act["domain"], act["service"], payload)
+    if request is not None:
+        fast_path = getattr(request.app.state, "fast_path", None)
+        if fast_path is not None:
+            try:
+                fast_path.remember_external(user.id, 0, checked.actions)
+            except Exception:  # noqa: BLE001
+                pass
+    return None
 
 
 async def _call(

@@ -39,7 +39,8 @@ class ConfirmIn(BaseModel):
 
 @router.post("")
 async def chat(payload: ChatIn, user: CurrentUser, request: Request) -> dict[str, Any]:
-    return await _service(request).chat(user, payload.message, payload.session_id)
+    return await _service(request).chat(user, payload.message,
+                                       payload.session_id, channel="web")
 
 
 @router.post("/confirm")

@@ -24,9 +24,17 @@ _FORBIDDEN_SERVICES: dict[str, frozenset[str]] = {
 }
 
 _active: set[str] = set()
+_active_by_entity: dict[str, str] = {}
 
 
-def set_emergency(kind: str, active: bool) -> None:
+def set_emergency(kind: str, active: bool, entity_id: str | None = None) -> None:
+    """按 entity 记应急：一个传感器恢复不能清除另一个同类告警。"""
+    if entity_id:
+        if active:
+            _active_by_entity[entity_id] = kind
+        else:
+            _active_by_entity.pop(entity_id, None)
+        return
     if active:
         _active.add(kind)
     else:
@@ -34,11 +42,12 @@ def set_emergency(kind: str, active: bool) -> None:
 
 
 def active_emergencies() -> frozenset[str]:
-    return frozenset(_active)
+    return frozenset(_active) | frozenset(_active_by_entity.values())
 
 
 def clear_emergencies() -> None:
     _active.clear()
+    _active_by_entity.clear()
 
 
 def emergency_block_reason(action: dict[str, Any],

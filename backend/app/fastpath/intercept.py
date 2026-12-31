@@ -34,7 +34,9 @@ _ACTION_VERBS = (
 _VERB_ALT = "|".join(_ACTION_VERBS)
 
 # 强否定词：出现即拦截（已豁免「取消静音」类媒体说法，见 detect_negation）。
-_STRONG_NEGATION = ("不要", "不许", "不准", "不得", "不能", "不用", "禁止", "别再")
+_STRONG_NEGATION = ("不要", "不许", "不准", "不得", "不能", "不用", "禁止", "别再",
+                    "无需", "无须", "没必要", "不需要", "没说", "没让你", "谁让你",
+                    "谁叫你", "谁允许", "凭什么", "为什么", "难道", "怎么能")
 # 撤销类：快路径不做撤销，落慢路径按完整上下文处理。
 _UNDO_WORDS = ("取消", "撤销", "恢复刚才", "恢复上次", "回到刚才", "刚才的操作")
 # 安防类：开锁/解除报警/关摄像头不进快路径直接执行，守分级硬规则（封顶 L2b）。
@@ -49,6 +51,19 @@ _BU_RE = re.compile(rf"不(?={_VERB_ALT})")
 _BU_QUESTION_RE = re.compile(r"([开关])不\1")
 
 _MEDIA_UNMUTE = ("取消静音", "解除静音", "恢复声音", "打开声音")
+
+# 安防结构化识别：安防名词与危险动词在窗口内共现（容房间前缀/把字句/语序颠倒）
+_SECURITY_NOUNS = ("门锁", "智能锁", "报警器", "报警", "警报", "安防系统", "安防",
+                   "摄像头", "监控", "门禁", "防盗")
+_SECURITY_DANGER_VERBS = ("打开", "开启", "解锁", "开锁", "撤防", "解除", "关闭",
+                          "关掉", "关上", "停用", "禁用", "关")
+_SECURITY_STRUCT_RE = re.compile(
+    r"(?:把|将)?[^，。；]{0,6}?(?:" + "|".join(_SECURITY_NOUNS) + r")"
+    r"[^，。；]{0,4}?(?:" + "|".join(_SECURITY_DANGER_VERBS) + r")"
+    r"|(?:" + "|".join(_SECURITY_DANGER_VERBS) + r")"
+    r"[^，。；]{0,6}?(?:" + "|".join(_SECURITY_NOUNS) + r")")
+# 「锁门/上锁/门锁上了」是安全方向，不拦截；查询类「门锁状态」不拦截
+_SECURITY_SAFE_RE = re.compile(r"(上锁|锁门|锁上了|锁好|布防|设防)")
 
 
 @dataclass(frozen=True)
@@ -80,6 +95,15 @@ def detect_negation(
     for word in _SECURITY_WORDS:
         if word in probe:
             return Intercept("security", word)
+    if "撤防" in probe:
+        return Intercept("security", "撤防")
+    if not _SECURITY_SAFE_RE.search(probe):
+        match = _SECURITY_STRUCT_RE.search(probe)
+        if match:
+            return Intercept("security", match.group(0))
+    # 疑问/反问落慢路径：「开了吗/关了吗」不是指令
+    if probe.endswith("了吗") or "了吗" in probe:
+        return Intercept("negation", "了吗")
     for word in _UNDO_WORDS:
         if word in probe:
             return Intercept("undo", word)
@@ -194,6 +218,15 @@ def detect_time_markers(
 
     match = _DELAY_RE.search(normalized)
     if match:
+        markers.append(Intercept("time", match.group(0), schedulable=True))
+    # 拉丁缩写延时（30m后/2h后）与时长（开灯5分钟）同样是时间限定
+    match = re.search(r"[0-9]+\s*(?:min|sec|hr|[msh])(?:后|之后|以后)?",
+                      normalized)
+    if match:
+        markers.append(Intercept("time", match.group(0), schedulable=True))
+    match = re.search(r"[0-9一二两三四五六七八九十]+个?(?:分钟|小时|秒)",
+                      normalized)
+    if match and not any(m.marker == match.group(0) for m in markers):
         markers.append(Intercept("time", match.group(0), schedulable=True))
     match = re.search(r"(半个?小时|一刻钟)(?:后|之后|以后)", normalized)
     if match:

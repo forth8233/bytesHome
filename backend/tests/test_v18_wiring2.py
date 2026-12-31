@@ -113,7 +113,7 @@ async def test_auto_approved_guard_reject_fails_with_audit(factory):
         entity_id="light.x", event_type="e",
         actions=[{"domain": "light", "service": "turn_on", "entity_id": "light.x", "data": {}}],
         thought="t", suggestion="s", risk_level="low", risk_source="code",
-        trace_id="x", member_id=member.id, grade="L2a",
+        trace_id="x", member_id=member.id, grade="L1",
         timeout_default="execute", auto_execute=True)
     summary = await svc.process_auto_approved()
     assert summary["failed"] == 1

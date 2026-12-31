@@ -23,8 +23,10 @@ from app.services.audit import add_audit
 class AutoPolicyService:
     """AutoPolicy 表的 CRUD 与放行判定。"""
 
-    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession],
+                 config=None) -> None:
         self._session_factory = session_factory
+        self._config = config
 
     # ---------- 签名工具 ----------
 
@@ -116,8 +118,25 @@ class AutoPolicyService:
         """
         if not guard.passed:
             return False
-        if guard.risk_level == "high":
+        if guard.risk_level == "high" or guard.requires_confirm:
             return False
+        # 硬规则：关机类/安防/scene/script/automation 永不自动放行
+        for action in guard.actions:
+            if action.get("service") == "turn_off":
+                return False
+            if action.get("domain") in ("lock", "alarm_control_panel",
+                                        "camera", "scene", "script",
+                                        "automation", "valve"):
+                return False
+        # L1 开关 + 全屋暂停
+        if self._config is not None:
+            settings = self._config.global_settings()
+            if not (settings.get("m0") or {}).get("l1_enabled", False):
+                return False
+            from app.services.control import is_paused
+
+            if is_paused(settings):
+                return False
         if not guard.signatures:
             return False
         async with self._session_factory() as session:

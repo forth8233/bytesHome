@@ -149,7 +149,7 @@ const taskColumns = [
     key: 'actions',
     width: 90,
     render: (row) =>
-      row.status === 'pending'
+      row.can_cancel
         ? actionButton('取消', 'error', () => confirmCancel(row))
         : '—',
   },
@@ -197,7 +197,7 @@ onMounted(load)
   <div>
     <h2 class="page-title">定时任务</h2>
     <p class="page-subtitle">
-      查看语音/对话设置的定时指令，可提前取消；下方为定时执行记录，便于审查。
+      查看语音/对话设置的定时指令；普通成员只看自己的、只能取消自己的，管理员可看全部。
     </p>
 
     <n-space style="margin-bottom: 14px" align="center">

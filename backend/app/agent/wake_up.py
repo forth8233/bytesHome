@@ -342,9 +342,10 @@ class WakeUpService:
                 grade=card["grade"],
                 # 计划须人工确认：永不超时执行（否则前一晚就会执行）
                 timeout_default="skip", auto_execute=False,
-                expire_seconds=max(900, int((
+                # 时段上限 36h：配置异常不能造出永不过期计划
+                expire_seconds=min(36 * 3600, max(900, int((
                     datetime.combine(target_day, time(12, 0)) - now
-                ).total_seconds())),
+                ).total_seconds()))),
                 context={"trigger": {"scene": SCENE_KEY,
                                      "target_date": target_day.isoformat()},
                          "device_states": {

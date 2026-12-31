@@ -1,5 +1,3 @@
-import secrets
-
 import structlog
 from sqlalchemy import func, select
 
@@ -24,8 +22,13 @@ async def _ensure_admin() -> None:
         if existing:
             return
 
-        generated = not settings.initial_admin_password
-        password = settings.initial_admin_password or secrets.token_urlsafe(12)
+        if not settings.initial_admin_password:
+            # 先校验后落库：未设密码绝不创建随机密码管理员锁死系统
+            raise RuntimeError(
+                "admin account does not exist and INITIAL_ADMIN_PASSWORD is unset: "
+                "set INITIAL_ADMIN_PASSWORD in the environment before first start"
+            )
+        password = settings.initial_admin_password
         session.add(
             Member(
                 username=settings.initial_admin_username,
@@ -35,11 +38,3 @@ async def _ensure_admin() -> None:
             )
         )
         await session.commit()
-
-    if generated:
-        # No plaintext anywhere: refusing to mint a throwaway password that would
-        # have to live somewhere (file/log). Require the operator to configure it.
-        raise RuntimeError(
-            "admin account does not exist and INITIAL_ADMIN_PASSWORD is unset: "
-            "set INITIAL_ADMIN_PASSWORD in the environment before first start"
-        )

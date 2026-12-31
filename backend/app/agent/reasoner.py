@@ -201,7 +201,6 @@ class Reasoner:
         if record is None:
             return
 
-        await self._publish("proposal.created", record)
         self.counters["proposed"] += 1
         logger.info(
             "reasoner.proposed",
@@ -209,19 +208,6 @@ class Reasoner:
             entity_id=event.entity_id,
             risk=record["risk_level"],
         )
-        if self._notifier is not None and member_id is not None:
-            member = await self._load_member(member_id)
-            if member is not None:
-                status_handler = getattr(self._notifier, "notify_proposal_status", None)
-                if status_handler is not None:
-                    status = await status_handler(member, record)
-                    delivered = bool(status.get("delivered"))
-                else:
-                    # 旧通道没有回执能力：API 接受只算 provider_accepted，不算送达（T21）
-                    await self._notifier.notify_proposal(member, record)
-                    delivered = False
-                await self._proposals.mark_notify_delivered(record["id"], delivered)
-
     async def _try_auto_allow(
         self, event: ProcessedEvent, guard, trace_id: str, member_id: int | None
     ) -> bool:
@@ -234,41 +220,27 @@ class Reasoner:
             self.counters["auto_allow_miss"] += 1
             return False
 
-        results: list[dict[str, Any]] = []
-        ok = True
-        for action in guard.actions:
-            payload = dict(action.get("data") or {})
-            if action.get("entity_id"):
-                payload["entity_id"] = action["entity_id"]
-            try:
-                output = await self._adapter.call_service(
-                    str(action.get("domain")), str(action.get("service")), payload
-                )
-                results.append({"action": action, "ok": True, "result": output})
-            except Exception as exc:  # noqa: BLE001 - 单条失败即整体失败
-                ok = False
-                results.append({"action": action, "ok": False, "error": str(exc)[:300]})
-                break
-
-        try:
-            async with self._session_factory() as session:
-                add_audit(
-                    session,
-                    member_id=member_id,
-                    action="auto_allow" if ok else "auto_allow.failed",
-                    target=event.entity_id,
-                    detail={
-                        "event_type": event.event_type,
-                        "trace_id": trace_id,
-                        "signatures": guard.signatures,
-                        "actions": guard.actions,
-                        "results": results,
-                    },
-                )
-                await session.commit()
-        except Exception:  # noqa: BLE001 - 审计写失败不影响执行结果
-            logger.exception("reasoner.auto_allow_audit_failed", entity_id=event.entity_id)
-
+        # 落提案记录（L1 auto_execute）再由 process_auto_approved 执行，
+        # 这样自动放行可审计、可一键撤销，不再裸执行。
+        record, outcome = await self._proposals.create(
+            entity_id=event.entity_id,
+            event_type=event.event_type,
+            actions=guard.actions,
+            thought="auto_policy 自动放行",
+            suggestion="已按自动放行策略执行，可在提案页撤销",
+            risk_level=guard.risk_level,
+            risk_source="code",
+            trace_id=trace_id,
+            member_id=member_id,
+            source="auto_policy",
+            grade="L1",
+            timeout_default="execute",
+            auto_execute=True,
+        )
+        if record is None:
+            return False
+        summary = await self._proposals.process_auto_approved()
+        ok = summary.get("executed", 0) > 0
         self.counters["auto_allow"] += 1 if ok else 0
         self.counters["auto_allow_failed"] += 0 if ok else 1
         await self._publish(
@@ -279,7 +251,7 @@ class Reasoner:
                 "risk_level": guard.risk_level,
                 "ok": ok,
                 "actions": guard.actions,
-                "results": results,
+                "proposal_id": record["id"],
                 "trace_id": trace_id,
             },
         )
@@ -289,6 +261,7 @@ class Reasoner:
             event_type=event.event_type,
             risk=guard.risk_level,
             ok=ok,
+            proposal_id=record["id"],
         )
         return True
 
@@ -311,7 +284,7 @@ class Reasoner:
             },
         )
         self.counters["alerted"] += 1
-        logger.warning("reasoner.alert", entity_id=event.entity_id, suggestion=suggestion[:120])
+        logger.warning("reasoner.alert", entity_id=event.entity_id)
         if self._notifier is not None and member_id is not None:
             member = await self._load_member(member_id)
             if member is not None:

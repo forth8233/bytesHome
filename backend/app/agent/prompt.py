@@ -29,7 +29,8 @@ SYSTEM_PROMPT = """你是家庭自动化管家，你的职责是观察家庭状�
 def _u(value: Any) -> str | None:
     if value is None:
         return None
-    return f"<untrusted>{value}</untrusted>"
+    from app.core.untrusted import wrap_untrusted
+    return wrap_untrusted(value)
 
 
 def build_messages(bundle: Any) -> list[dict[str, str]]:

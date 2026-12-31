@@ -114,6 +114,8 @@ class ShortContext:
     area_id: str | None = None
     area_name: str | None = None
     last_action: dict = field(default_factory=dict)
+    channel: str = ""
+    entity_ids: list = field(default_factory=list)
     updated_at: float = field(default_factory=time.monotonic)
     ttl_seconds: float = DEFAULT_TTL_SECONDS
 
@@ -150,6 +152,14 @@ class ContextStore:
             stored.updated_at = now
         with self._lock:
             self._items[stored.key] = stored
+            if len(self._items) > 1000:
+                expired = [k for k, v in self._items.items() if v.is_expired()]
+                for k in expired:
+                    del self._items[k]
+                while len(self._items) > 1000:
+                    oldest = min(self._items,
+                                 key=lambda k: self._items[k].updated_at)
+                    del self._items[oldest]
         return stored.copy()
 
     def get(
@@ -167,7 +177,8 @@ class ContextStore:
             return ctx.copy()
 
     def get_member_latest(
-        self, member_id: str, now: float | None = None
+        self, member_id: str, now: float | None = None,
+        channel: str | None = None,
     ) -> ShortContext | None:
         """取该成员任意会话里最近一条未过期上下文。
 
@@ -180,6 +191,7 @@ class ContextStore:
                 ctx
                 for (member, _session), ctx in self._items.items()
                 if member == member_id and not ctx.is_expired(now)
+                and (channel is None or ctx.channel == channel)
             ]
             if not candidates:
                 return None

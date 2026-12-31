@@ -597,7 +597,7 @@ async def import_lexicon(
             force=force,
         )
     await _audit_import(session, admin, filename, result)
-    if result.get("imported"):
+    if result.get("imported") or result.get("duplicate"):
         await _reload_engine(request)
     return result
 
@@ -826,7 +826,9 @@ async def test_voice(
             status.HTTP_503_SERVICE_UNAVAILABLE, "fast path is not ready"
         )
     result = await engine.test(payload.text, admin)
-    return result.get("voice") or {
-        "route": "slow_path",
-        "reason": "voice_disabled_or_no_match",
-    }
+    reason = None
+    if result.get("intercept"):
+        reason = f"intercepted:{result['intercept'].get('kind')}"
+    elif result.get("route") == "slow_path":
+        reason = "voice_disabled_or_no_match"
+    return {**result, "reason": reason}

@@ -5,7 +5,7 @@ from sqlalchemy import delete, func, select
 from app.api.deps import AdminUser, DbSession
 from app.api.routers.auth import MemberOut
 from app.core.security import hash_password
-from app.db.models import Member, MemberEntityPermission
+from app.db.models import Member, MemberEntityPermission, RefreshToken
 
 router = APIRouter(prefix="/api/members", tags=["members"])
 
@@ -67,12 +67,16 @@ async def update_member(
     member = await session.get(Member, member_id)
     if member is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "member not found")
-    if payload.role == "member" and member.role == "admin":
+    if member.role == "admin" and (
+            payload.role == "member" or payload.enabled is False):
         await _ensure_not_last_admin(session, member_id)
     if payload.display_name is not None:
         member.display_name = payload.display_name
     if payload.password is not None:
         member.password_hash = hash_password(payload.password)
+        # 密码变更撤销全部 refresh token，旧会话不能再续期
+        await session.execute(
+            delete(RefreshToken).where(RefreshToken.member_id == member_id))
     if payload.role is not None:
         member.role = payload.role
     if payload.notify_service is not None:
@@ -135,7 +139,8 @@ async def replace_permissions(
 
 async def _ensure_not_last_admin(session, member_id: int) -> None:
     admin_count = await session.scalar(
-        select(func.count()).select_from(Member).where(Member.role == "admin")
+        select(func.count()).select_from(Member).where(
+            Member.role == "admin", Member.enabled.is_(True))
     )
     if admin_count and admin_count <= 1:
         raise HTTPException(status.HTTP_409_CONFLICT, "cannot remove the last administrator")

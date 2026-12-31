@@ -30,8 +30,16 @@ class Heartbeat:
         self._sender = sender
         self._interval = interval_seconds
         self.last_sent_at: float | None = None
+        self.last_beat_at: str | None = None
         self.sent = 0
         self.failed = 0
+        self._alert_after = max(180.0, interval_seconds * 3)
+
+    @property
+    def alert_due(self) -> bool:
+        return watchdog_alert_due(
+            self.last_sent_at, now_monotonic=time.monotonic(),
+            alert_after_seconds=self._alert_after)
 
     async def beat(self) -> bool:
         try:
@@ -40,6 +48,9 @@ class Heartbeat:
             ok = False
         if ok:
             self.last_sent_at = time.monotonic()
+            from datetime import datetime, timezone
+
+            self.last_beat_at = datetime.now(timezone.utc).isoformat()
             self.sent += 1
         else:
             self.failed += 1
@@ -77,7 +88,7 @@ async def reconcile_on_reconnect(
         if detected is None:
             continue
         kind, active = detected
-        set_emergency(kind, active)
+        set_emergency(kind, active, entity_id)
         if active:
             alerting.append({"entity_id": entity_id, "kind": kind})
     renotified = 0

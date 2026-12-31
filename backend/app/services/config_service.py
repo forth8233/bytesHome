@@ -21,6 +21,10 @@ DEFAULT_GLOBAL: dict[str, Any] = {
     "feedback_cooldown_seconds": 3600,
     "feedback_reject_threshold": 2,
     "notify_min_interval_seconds": 300,
+    "alert_notify_min_interval_seconds": 60,
+    "presence_map": {},
+    "visitor_mode": False,
+    "config_version": 1,
     # M0 可信底座（V2.0 14.2）：L1 默认关闭；超时一律不执行（V2.3 §10.1）
     "m0": {
         "l1_enabled": False,
@@ -266,7 +270,8 @@ DEFAULT_WHITELIST: dict[str, Any] = {
         ],
         "deny": [],
         # 只读观测：进状态缓存供查询和环境观测，不进事件管道（不触发推理）
-        "observe": ["sensor.*"],
+        "observe": ["sensor.*", "person.*", "device_tracker.*",
+                    "binary_sensor.*", "sun.*"],
     },
     "services": {
         "allow": [
@@ -291,6 +296,102 @@ DEFAULT_WHITELIST: dict[str, Any] = {
 }
 
 
+# ---- global 配置 schema 化：类型以 DEFAULT_GLOBAL 为准 ----
+# 字符串 "false" 不能开 L1：bool 叶子只接受真 bool；存量错类型读时回退默认。
+_FREE_FORM_KEYS = {"presence_map", "model_pricing", "model_pricing_auto",
+                   "scopes", "child", "elder"}
+
+
+def _type_ok(default: Any, value: Any, key: str = "") -> bool:
+    if key in _FREE_FORM_KEYS:
+        return isinstance(value, dict)
+    if default is None:
+        return value is None or isinstance(value, (int, float, str, bool)) \
+            and not isinstance(value, bool) or value is None
+    if isinstance(default, bool):
+        return isinstance(value, bool)
+    if isinstance(default, int):
+        return isinstance(value, int) and not isinstance(value, bool)
+    if isinstance(default, float):
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(default, str):
+        return isinstance(value, str)
+    if isinstance(default, list):
+        return isinstance(value, list)
+    if isinstance(default, dict):
+        return isinstance(value, dict)
+    return True
+
+
+def validate_global(payload: Any, base: dict | None = None,
+                    path: str = "") -> list[str]:
+    """校验 global 配置类型，返回错误列表（空=通过）。"""
+    base = DEFAULT_GLOBAL if base is None else base
+    if not isinstance(payload, dict):
+        return [f"{path or 'global'} must be an object"]
+    errors: list[str] = []
+    for key, value in payload.items():
+        if key not in base:
+            if not path:
+                errors.append(f"unknown setting: {key}")
+            continue
+        default = base[key]
+        here = f"{path}.{key}" if path else key
+        if isinstance(default, dict) and key not in _FREE_FORM_KEYS:
+            if not isinstance(value, dict):
+                errors.append(f"{here} must be an object")
+            else:
+                errors.extend(validate_global(value, default, here))
+        elif not _type_ok(default, value, key):
+            errors.append(
+                f"{here} must be {type(default).__name__}, "
+                f"got {type(value).__name__}")
+    return errors
+
+
+def deep_merge(base: Any, override: Any, key: str = "") -> Any:
+    """递归深合并；override 类型与默认不符时回退默认（防存量错类型生效）。"""
+    if isinstance(base, dict) and isinstance(override, dict) \
+            and key not in _FREE_FORM_KEYS:
+        merged = {}
+        for k, default in base.items():
+            merged[k] = deep_merge(default, override[k], k) \
+                if k in override else _deep_copy(default)
+        for k, value in override.items():
+            if k not in base:
+                merged[k] = value
+        return merged
+    if override is None and base is not None and not isinstance(base, dict):
+        # 显式 None 只对默认 None 的叶子有效，其余回退默认
+        return _deep_copy(base)
+    if not _type_ok(base, override, key):
+        return _deep_copy(base)
+    return override
+
+
+def _deep_copy(value: Any) -> Any:
+    import copy
+
+    return copy.deepcopy(value)
+
+
+def global_diff(value: dict[str, Any], base: dict | None = None) -> dict[str, Any]:
+    """只存与默认不同的部分：新版本默认变更能自动生效，不被整表冻结。"""
+    base = DEFAULT_GLOBAL if base is None else base
+    diff: dict[str, Any] = {}
+    for key, item in (value or {}).items():
+        if key not in base:
+            diff[key] = item
+        elif isinstance(base[key], dict) and isinstance(item, dict) \
+                and key not in _FREE_FORM_KEYS:
+            sub = global_diff(item, base[key])
+            if sub:
+                diff[key] = sub
+        elif item != base[key]:
+            diff[key] = item
+    return diff
+
+
 class ConfigService:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self._session_factory = session_factory
@@ -310,7 +411,13 @@ class ConfigService:
     def get(self, key: str, default: Any = None) -> Any:
         return self._cache.get(key, default)
 
-    async def set(self, key: str, value: Any, *, encrypted: bool = False) -> None:
+    async def set(self, key: str, value: Any, *, encrypted: bool = False,
+                  member_id: int | None = None, audit: bool = True) -> None:
+        if key == "global" and isinstance(value, dict):
+            errors = validate_global(value)
+            if errors:
+                raise ValueError("; ".join(errors[:5]))
+            value = global_diff(value)
         payload = json.dumps(value, ensure_ascii=False)
         stored = encrypt(payload) if encrypted else payload
         async with self._session_factory() as session:
@@ -320,6 +427,14 @@ class ConfigService:
             else:
                 row.value = stored
                 row.encrypted = encrypted
+            if audit:
+                from app.services.audit import add_audit
+
+                changed = sorted(value.keys()) if isinstance(value, dict) else []
+                add_audit(session, member_id=member_id,
+                          action="config.changed", target=key[:255],
+                          detail={"keys": changed[:50],
+                                  "encrypted": encrypted})
             await session.commit()
         self._cache[key] = value
 
@@ -332,7 +447,7 @@ class ConfigService:
             ("whitelist", DEFAULT_WHITELIST),
         ):
             if key not in self._cache:
-                await self.set(key, value)
+                await self.set(key, value, audit=False)
                 seeded = True
         # embedding 配置含 api_key，须加密存储
         if "llm.embedding" not in self._cache:
@@ -346,30 +461,25 @@ class ConfigService:
             await self.load()
 
     def whitelist(self) -> WhitelistRules:
-        return WhitelistRules.from_dict(self.get("whitelist", DEFAULT_WHITELIST))
+        data = self.get("whitelist", DEFAULT_WHITELIST)
+        # 存量配置 observe 仍是旧默认时补齐主动信号域（用户自定义过则不干预）
+        try:
+            observe = (data or {}).get("entities", {}).get("observe")
+            if observe == ["sensor.*"]:
+                import copy
+
+                data = copy.deepcopy(data)
+                data["entities"]["observe"] = list(
+                    DEFAULT_WHITELIST["entities"]["observe"])
+        except Exception:  # noqa: BLE001
+            pass
+        return WhitelistRules.from_dict(data)
 
     def global_settings(self) -> dict[str, Any]:
-        merged = dict(DEFAULT_GLOBAL)
-        merged.update(self.get("global", {}) or {})
-        fast_path = dict(DEFAULT_GLOBAL["fast_path"])
-        fast_path.update(merged.get("fast_path") or {})
-        merged["fast_path"] = fast_path
-        m0 = dict(DEFAULT_GLOBAL["m0"])
-        m0.update(merged.get("m0") or {})
-        merged["m0"] = m0
-        bedtime = dict(DEFAULT_GLOBAL["bedtime"])
-        bedtime.update(merged.get("bedtime") or {})
-        merged["bedtime"] = bedtime
-        leave_home = dict(DEFAULT_GLOBAL["leave_home"])
-        leave_home.update(merged.get("leave_home") or {})
-        merged["leave_home"] = leave_home
-        for section in ("homecoming", "night_light", "wake_up", "comfort",
-                        "care", "weekly_digest", "control", "household",
-                        "llm_online"):
-            values = dict(DEFAULT_GLOBAL[section])
-            values.update(merged.get(section) or {})
-            merged[section] = values
-        return merged
+        stored = self.get("global", {}) or {}
+        if not isinstance(stored, dict):
+            stored = {}
+        return deep_merge(DEFAULT_GLOBAL, stored)
 
     def llm_settings(self, which: str = "primary") -> dict[str, Any]:
         value = self.get(f"llm.{which}")

@@ -45,7 +45,8 @@ def estimate_tokens(text: str) -> int:
 def _u(value: object) -> str | None:
     if value is None:
         return None
-    return f"<untrusted>{value}</untrusted>"
+    from app.core.untrusted import wrap_untrusted
+    return wrap_untrusted(value)
 
 
 @dataclass(slots=True)

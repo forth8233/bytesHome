@@ -95,11 +95,23 @@ async def ha_import(user: AdminUser, session: DbSession,
     return await spatial.import_ha_areas(session, areas, floors, member_id=user.id)
 
 
+class SpacePatch(BaseModel):
+    name: str | None = Field(default=None, min_length=1, max_length=128)
+    space_type: str | None = None
+    parent_space_id: int | None = None
+    aliases: list[str] | None = None
+    room_type: str | None = None
+    privacy_level: str | None = None
+    usage_type: str | None = None
+    ha_area_id: str | None = None
+    ha_floor_id: str | None = None
+
+
 @router.patch("/spaces/{space_id}")
-async def patch_space(space_id: int, payload: dict[str, Any], user: AdminUser,
+async def patch_space(space_id: int, payload: SpacePatch, user: AdminUser,
                       session: DbSession) -> dict[str, Any]:
-    payload.pop("id", None)
-    return await spatial.update_space(session, space_id, member_id=user.id, **payload)
+    data = payload.model_dump(exclude_unset=True)
+    return await spatial.update_space(session, space_id, member_id=user.id, **data)
 
 
 @router.get("/spaces/{space_id}/state")
@@ -230,21 +242,27 @@ async def list_policies(user: CurrentUser, session: DbSession) -> dict[str, Any]
     return {"items": [spatial.serialize_policy(p) for p in rows]}
 
 
+class EnvironmentProposalIn(BaseModel):
+    space_id: int
+    domain: str = Field(min_length=1, max_length=64)
+    observations: dict[str, float] = Field(default_factory=dict)
+    activity: str | None = Field(default=None, max_length=64)
+
+
 @router.post("/environment/proposals")
-async def environment_proposal(payload: dict[str, Any], user: CurrentUser,
+async def environment_proposal(payload: EnvironmentProposalIn, user: CurrentUser,
                                request: Request, session: DbSession,
                                adapter: HADep) -> dict[str, Any]:
     service = getattr(request.app.state, "proposal_service", None)
     if service is None:
         raise HTTPException(503, "proposal service unavailable")
     await _ensure_capabilities(session, adapter)
-    observations = {}
-    for metric, value in (payload.get("observations") or {}).items():
-        observations[metric] = {"value": value}
+    observations = {metric: {"value": value}
+                    for metric, value in payload.observations.items()}
     return await spatial.create_environment_proposal(
-        session, service, space_id=int(payload["space_id"]),
-        domain=str(payload["domain"]), observations=observations, member_id=user.id,
-        activity=(payload.get("activity") or None))
+        session, service, space_id=payload.space_id,
+        domain=payload.domain, observations=observations, member_id=user.id,
+        activity=payload.activity)
 
 
 @router.post("/proposals/{proposal_id}/confirm")
@@ -313,15 +331,19 @@ async def get_capability(capability_id: int, user: CurrentUser,
     return spatial.serialize_capability(cap)
 
 
+class CapabilityValidateIn(BaseModel):
+    action: str = Field(default="", max_length=128)
+    params: dict[str, Any] = Field(default_factory=dict)
+
+
 @router.post("/capabilities/{capability_id}/validate")
-async def validate_capability(capability_id: int, payload: dict[str, Any],
+async def validate_capability(capability_id: int, payload: CapabilityValidateIn,
                               user: CurrentUser, session: DbSession) -> dict[str, Any]:
     cap = await session.get(Capability, capability_id)
     if cap is None:
         raise HTTPException(404, "capability not found")
     errors = spatial.validate_capability_params(
-        spatial.serialize_capability(cap), str(payload.get("action") or ""),
-        payload.get("params") or {})
+        spatial.serialize_capability(cap), payload.action, payload.params)
     return {"valid": not errors, "errors": errors}
 
 

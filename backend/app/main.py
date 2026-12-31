@@ -65,6 +65,13 @@ logger = structlog.get_logger(__name__)
 async def lifespan(app: FastAPI):
     settings = get_settings()
     configure_logging(settings.log_level)
+    if settings.secret_key_is_default:
+        if settings.app_env.lower() in ("prod", "production"):
+            raise RuntimeError(
+                "APP_SECRET_KEY is still the default value; set a strong "
+                "APP_SECRET_KEY before starting in production")
+        logger.error("app.secret_key_default",
+                     hint="set APP_SECRET_KEY; JWT/encryption derive from it")
     if settings.auto_create_schema:
         await init_db()
 
@@ -85,11 +92,36 @@ async def lifespan(app: FastAPI):
     )
     await space_memory_sink.start()
     adapter.event_sink = pipeline.handle
+    # on_reconnect 在 start 前赋值（首次连接对账不丢）；通知器就绪后经 app.state 取
+    async def _reconcile_early(states):
+        from sqlalchemy import select as _select
+
+        from app.agent.watchdog import reconcile_on_reconnect
+        from app.db.models import Member as _Member
+
+        notifier = getattr(app.state, "multi_notifier", None)
+
+        async def _notify(entity_id, kind):
+            if notifier is None:
+                return False
+            async with SessionFactory() as _s:
+                admin = await _s.scalar(
+                    _select(_Member).where(_Member.role == "admin").limit(1))
+            if admin is None:
+                return False
+            return bool(await notifier.notify_alert(
+                admin, entity_id=entity_id,
+                suggestion=f"重连对账：{kind} 告警仍在持续", risk_level="high"))
+
+        async with SessionFactory() as _session:
+            await reconcile_on_reconnect(_session, states, notify=_notify)
+
+    adapter.on_reconnect = _reconcile_early
     await adapter.start()
 
     sse_hub = SSEHub()
-    guard = ActionGuard(config, SessionFactory)
-    auto_policy_service = AutoPolicyService(SessionFactory)
+    guard = ActionGuard(config, SessionFactory, state_cache=adapter.cache)
+    auto_policy_service = AutoPolicyService(SessionFactory, config=config)
     proposal_service = ProposalService(
         session_factory=SessionFactory,
         config=config,
@@ -117,6 +149,14 @@ async def lifespan(app: FastAPI):
         proposals=proposal_service,
         sse=sse_hub,
     )
+    try:
+        from app.fastpath.voice_import import seed_pdf_entries
+
+        async with SessionFactory() as _seed_session:
+            await seed_pdf_entries(_seed_session)
+            await _seed_session.commit()
+    except Exception:  # noqa: BLE001 - seed 失败不阻塞启动
+        logger.exception("app.lexicon_seed_failed")
     await fast_path.reload()
     chat_service = ChatService(
         session_factory=SessionFactory,
@@ -163,6 +203,9 @@ async def lifespan(app: FastAPI):
         adapter=adapter,
         auto_policy=auto_policy_service,
     )
+    proposal_service.notifier = multi_notifier
+    proposal_service.context_sink = (
+        lambda mid, sid, acts: fast_path.remember_external(mid, sid, acts))
     await reasoner.start()
     await channel_manager.start()
     sweeper = asyncio.create_task(proposal_service.run_sweeper(), name="proposal-sweeper")
@@ -172,6 +215,8 @@ async def lifespan(app: FastAPI):
         guard=guard,
         channel_notifier=channel_notifier,
     )
+    schedule_runner.context_sink = (
+        lambda mid, sid, acts: fast_path.remember_external(mid, sid, acts))
     sched_task = asyncio.create_task(schedule_runner.run(), name="scheduled-task-runner")
     decay_task = asyncio.create_task(
         run_periodic_decay(SessionFactory), name="space-profile-decay"
@@ -193,28 +238,25 @@ async def lifespan(app: FastAPI):
         name="proactive-wiring",
     )
     accum_task = asyncio.create_task(accumulation.run_daily(), name="rag-accumulate-daily")
+    # 心跳看门狗接线：周期 beat，health 暴露 last_beat/alert_due
+    from app.agent.watchdog import Heartbeat
 
-    # M0/F5 重连对账：安全实体仍告警的补发通知（通知器此时已就绪）
-    async def _reconcile(states):
-        from sqlalchemy import select as _select
+    async def _heartbeat_sender(payload):
+        logger.info("app.heartbeat", ts=payload.get("ts"))
+        return True
 
-        from app.agent.watchdog import reconcile_on_reconnect
-        from app.db.models import Member as _Member
+    _m0 = config.global_settings().get("m0") or {}
+    heartbeat = Heartbeat(
+        _heartbeat_sender,
+        interval_seconds=float(_m0.get("heartbeat_interval_seconds", 60)))
+    heartbeat._alert_after = float(
+        _m0.get("heartbeat_alert_after_seconds", 180))
+    heartbeat_task = asyncio.create_task(heartbeat.run(), name="heartbeat")
+    from app.services.retention import run_retention_loop
 
-        async def _notify(entity_id, kind):
-            async with SessionFactory() as _s:
-                admin = await _s.scalar(
-                    _select(_Member).where(_Member.role == "admin").limit(1))
-            if admin is None:
-                return False
-            return bool(await multi_notifier.notify_alert(
-                admin, entity_id=entity_id,
-                suggestion=f"重连对账：{kind} 告警仍在持续", risk_level="high"))
+    retention_task = asyncio.create_task(
+        run_retention_loop(SessionFactory, config), name="retention-prune")
 
-        async with SessionFactory() as _session:
-            await reconcile_on_reconnect(_session, states, notify=_notify)
-
-    adapter.on_reconnect = _reconcile
     app.state.config_service = config
     app.state.ha_adapter = adapter
     app.state.event_bus = bus
@@ -235,6 +277,7 @@ async def lifespan(app: FastAPI):
     app.state.multi_notifier = multi_notifier
     app.state.channel_notifier = channel_notifier
     app.state.accumulation_service = accumulation
+    app.state.heartbeat = heartbeat
     logger.info("app.started", auto_create_schema=settings.auto_create_schema)
     try:
         yield
@@ -259,9 +302,19 @@ async def lifespan(app: FastAPI):
             await wiring_task
         except asyncio.CancelledError:
             pass
+        retention_task.cancel()
+        try:
+            await retention_task
+        except asyncio.CancelledError:
+            pass
         accum_task.cancel()
         try:
             await accum_task
+        except asyncio.CancelledError:
+            pass
+        heartbeat_task.cancel()
+        try:
+            await heartbeat_task
         except asyncio.CancelledError:
             pass
         await channel_manager.stop()
@@ -325,6 +378,25 @@ def create_app() -> FastAPI:
             status_code=422,
             content={"code": 422, "message": message, "detail": errors},
         )
+
+    from sqlalchemy.exc import IntegrityError, OperationalError
+
+    @application.exception_handler(IntegrityError)
+    async def integrity_handler(_request: Request, exc: IntegrityError) -> JSONResponse:
+        logger.warning("app.integrity_conflict", error=str(exc.orig)[:200])
+        return JSONResponse(status_code=409, content={
+            "code": 409, "message": "resource conflict", "detail": None})
+
+    @application.exception_handler(OperationalError)
+    async def db_busy_handler(_request: Request, exc: OperationalError) -> JSONResponse:
+        text = str(exc.orig).lower()
+        if "locked" in text or "busy" in text:
+            return JSONResponse(status_code=503, content={
+                "code": 503, "message": "database busy, retry later",
+                "detail": None})
+        logger.exception("app.db_operational_error", error=str(exc)[:200])
+        return JSONResponse(status_code=500, content={
+            "code": 500, "message": "internal server error", "detail": None})
 
     @application.exception_handler(Exception)
     async def unhandled_exception_handler(_request: Request, exc: Exception) -> JSONResponse:

@@ -452,7 +452,7 @@ async def test_session_reference_repeats_last_action(env) -> None:
 
 
 async def test_already_satisfied_state_is_not_executed(env) -> None:
-    env.adapter.cache.states["light.living"]["last_updated"] = NOW
+    env.adapter.cache.states["light.living"]["last_updated"] = datetime.now(timezone.utc).isoformat()
     result = await env.engine.route(member(), "关客厅灯")
     assert result.status == "executed"
     assert env.adapter.calls == []

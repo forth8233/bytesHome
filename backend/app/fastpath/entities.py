@@ -41,11 +41,12 @@ class EntityResolver:
 
     def __init__(self, aliases: list[AliasRecord], registry=None) -> None:
         self._aliases = aliases
-        self._alias_by_name: dict[str, AliasRecord] = {}
+        self._alias_by_name: dict[str, list[AliasRecord]] = {}
         for record in aliases:
-            self._alias_by_name.setdefault(normalize(record.alias), record)
-            if record.display_name:
-                self._alias_by_name.setdefault(normalize(record.display_name), record)
+            self._alias_by_name.setdefault(normalize(record.alias), []).append(record)
+            if record.display_name and normalize(record.display_name) != normalize(record.alias):
+                self._alias_by_name.setdefault(
+                    normalize(record.display_name), []).append(record)
         self._registry = registry
 
     def resolve(
@@ -71,34 +72,86 @@ class EntityResolver:
             ]
 
         if explicit_all:
+            # 群控「都」优先于同名实体：先按名称/区域过滤，再全量执行
+            cleaned = target
+            for word in ("所有", "全部", "全屋", "每个", "都"):
+                cleaned = cleaned.replace(word, "")
+            cleaned = cleaned.strip("的里")
             candidates = refs
+            if cleaned:
+                named = [ref for ref in refs
+                         if cleaned in normalize(ref.name)
+                         or normalize(ref.name) in cleaned]
+                scoped = self._area_scoped(cleaned, refs)
+                if scoped is not None:
+                    area_refs, rest = scoped
+                    in_area = [ref for ref in area_refs
+                               if not rest or rest in normalize(ref.name)
+                               or strip_domain_words(rest) == ""]
+                    candidates = in_area or area_refs
+                elif named:
+                    candidates = named
+                else:
+                    by_area = self._match_area(
+                        strip_domain_words(cleaned) or cleaned, refs)
+                    if by_area:
+                        candidates = by_area
             return self._finish(candidates, target, domain, explicit_all=True, want_control=want_control)
 
-        alias = self._alias_by_name.get(target)
-        if alias is not None:
-            if domain and alias.domain and alias.domain != domain:
-                return Resolution("none", [], "domain_mismatch")
-            matched = [ref for ref in refs if ref.entity_id == alias.entity_id]
-            if not matched:
-                if view_patterns is not None and member is not None and member.role != "admin":
-                    if not any(
-                        fnmatch.fnmatchcase(alias.entity_id, pattern)
-                        for pattern in view_patterns
-                    ):
-                        return Resolution("none", [], "not_visible")
-                matched = [
-                    EntityRef(
+        # 区域限定先过滤区域：客厅筒灯 只在客厅里找筒灯
+        scoped = self._area_scoped(target, refs)
+        if scoped is not None:
+            area_refs, rest = scoped
+            named = [ref for ref in area_refs
+                     if normalize(ref.name) in (target, rest)
+                     or normalize(ref.name).endswith(rest)]
+            if not named:
+                named = [ref for ref in area_refs
+                         if rest and rest in normalize(ref.name)]
+            if named:
+                if len({ref.entity_id for ref in named}) > 1 and \
+                        len({normalize(ref.name) for ref in named}) == 1:
+                    return Resolution("ambiguous", named[:3],
+                                      "multi_candidate")
+                return self._finish(named, target, domain,
+                                    want_control=want_control)
+            return self._finish(area_refs, target, domain,
+                                want_control=want_control, room_text=rest)
+
+        aliases = self._alias_by_name.get(target) or []
+        if aliases:
+            matched = []
+            seen_ids = set()
+            for alias in aliases:
+                if domain and alias.domain and alias.domain != domain:
+                    continue
+                if alias.entity_id in seen_ids:
+                    continue
+                seen_ids.add(alias.entity_id)
+                found = [ref for ref in refs if ref.entity_id == alias.entity_id]
+                if found:
+                    matched.extend(found)
+                elif view_patterns is None or member is None or \
+                        member.role == "admin" or any(
+                            fnmatch.fnmatchcase(alias.entity_id, pattern)
+                            for pattern in view_patterns):
+                    matched.append(EntityRef(
                         entity_id=alias.entity_id,
                         name=alias.display_name or alias.alias,
                         area_id=alias.area_id,
                         domain=alias.domain or alias.entity_id.split(".", 1)[0],
-                        can_control=alias.can_control,
-                    )
-                ]
+                        can_control=alias.can_control))
+            if not matched:
+                return Resolution("none", [], "domain_mismatch")
+            if len(matched) > 1:
+                # 同名多实体 ambiguous 澄清，不静默首选
+                return Resolution("ambiguous", matched[:3], "multi_candidate")
             return self._finish(matched, target, domain, want_control=want_control)
 
         named = [ref for ref in refs if normalize(ref.name) == target]
         if named:
+            if len(named) > 1:
+                return Resolution("ambiguous", named[:3], "multi_candidate")
             return self._finish(named, target, domain, want_control=want_control)
 
         room_text = strip_domain_words(target)
@@ -232,13 +285,31 @@ class EntityResolver:
             return Resolution("ok", candidates, room_text=room_text)
         return Resolution("ambiguous", candidates[:3], "multi_candidate", room_text)
 
+    def _area_scoped(self, target: str,
+                     refs: list[EntityRef]) -> tuple[list[EntityRef], str] | None:
+        """target 以区域名开头时返回 (该区域 refs, 剩余文本)。"""
+        area_ids = {ref.area_id for ref in refs if ref.area_id}
+        best: tuple[list[EntityRef], str] | None = None
+        for area_id in area_ids:
+            name = normalize(self._area_name(area_id) or "")
+            for prefix in (name, normalize(area_id)):
+                if prefix and target.startswith(prefix) and len(target) > len(prefix):
+                    rest = target[len(prefix):].lstrip("的里")
+                    scoped = [ref for ref in refs if ref.area_id == area_id]
+                    if best is None or len(rest) < len(best[1]):
+                        best = (scoped, rest)
+        return best
+
     def _match_area(self, room_text: str, refs: list[EntityRef]) -> list[EntityRef]:
         area_ids = {ref.area_id for ref in refs if ref.area_id}
         matched_areas = set()
         room = normalize(room_text)
         for area_id in area_ids:
             name = normalize(self._area_name(area_id) or "")
-            if room == normalize(area_id) or (name and (room == name or room in name or name in room)):
+            # 收窄：只认相等或前缀关系（主卧/主卧室），不认任意子串
+            if room == normalize(area_id) or (name and (
+                    room == name or name.startswith(room)
+                    or room.startswith(name))):
                 matched_areas.add(area_id)
         if not matched_areas:
             return []

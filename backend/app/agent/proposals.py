@@ -437,15 +437,27 @@ class ProposalService:
         self._guard = guard
         self._sse = sse
         self.accumulation = accumulation
+        self.notifier = None
+        self.context_sink = None  # callable(member_id, session_id, actions)  # 通知出口收敛到 create()，main 接线注入
         self.counters: dict[str, int] = {}
 
     # ---------- 查询 ----------
 
-    async def get(self, proposal_id: int) -> dict[str, Any]:
+    @staticmethod
+    def _assert_access(proposal: Proposal, member) -> None:
+        """归属校验下沉服务层：系统提案（member_id=None）限 admin，
+        普通成员只能看/操作自己的提案。member=None 为系统内部调用。"""
+        if member is None or getattr(member, "role", "") == "admin":
+            return
+        if proposal.member_id != getattr(member, "id", None):
+            raise ProposalError(404, "proposal not found")
+
+    async def get(self, proposal_id: int, member=None) -> dict[str, Any]:
         async with self._session_factory() as session:
             proposal = await session.get(Proposal, proposal_id)
             if proposal is None:
                 raise ProposalError(404, "proposal not found")
+            self._assert_access(proposal, member)
             return serialize(proposal)
 
     async def list(
@@ -455,10 +467,13 @@ class ProposalService:
         page_size: int = 20,
         status: str | None = None,
         risk_level: str | None = None,
+        member=None,
     ) -> dict[str, Any]:
         page = max(1, page)
         page_size = max(1, min(100, page_size))
         conditions = []
+        if member is not None and getattr(member, "role", "") != "admin":
+            conditions.append(Proposal.member_id == member.id)
         if status:
             conditions.append(Proposal.status == status)
         if risk_level:
@@ -493,14 +508,14 @@ class ProposalService:
         self,
         *,
         entity_id: str,
-        event_type: str,
         actions: list[dict[str, Any]],
-        thought: str,
         suggestion: str,
-        risk_level: str,
-        risk_source: str,
-        trace_id: str,
-        member_id: int | None,
+        member_id: int | None = None,
+        event_type: str = "manual",
+        thought: str = "",
+        risk_level: str = "high",
+        risk_source: str = "code",
+        trace_id: str = "",
         source: str = "proposal",
         event_log_id: int | None = None,
         grade: str = "L2b",
@@ -513,6 +528,15 @@ class ProposalService:
         """创建提案。context 为 F7 决策快照原始上下文，落库前脱敏规范化。"""
         settings = self._config.global_settings()
         m0 = settings.get("m0") or {}
+        grade = normalize_grade(grade)
+        if auto_execute and grade != "L1":
+            # auto_execute 只能对应 L1；其它档位一律降为待确认
+            auto_execute = False
+            timeout_default = "skip"
+        if auto_execute and _control_paused(settings):
+            auto_execute = False
+            grade = "L2b"
+            timeout_default = "skip"
         if auto_execute and not m0.get("l1_enabled", False):
             # M0：L1 关闭时不直达执行，降为 L2b 待确认
             auto_execute = False
@@ -578,10 +602,57 @@ class ProposalService:
                 updated_at=now,
             )
             session.add(proposal)
+            await session.flush()
+            add_audit(session, member_id=member_id, action="proposal.created",
+                      target=f"proposal:{proposal.id}",
+                      detail={"source": source, "grade": grade,
+                              "risk_level": risk_level,
+                              "auto_execute": auto_execute})
             await session.commit()
             await session.refresh(proposal)
             self._count("created")
-            return serialize(proposal), "created"
+            record = serialize(proposal)
+        await self._notify_created(record)
+        return record, "created"
+
+    async def _notify_created(self, record: dict[str, Any]) -> None:
+        """通知出口收敛：SSE + 通道通知 + delivered 回写，只此一处。
+
+        场景/聊天/快路径提案都经 create() 到用户面前；通知失败只记录，
+        不回滚提案（提案本身仍可在提案页看到）。"""
+        await self._publish("proposal.created", record)
+        if self.notifier is None or record.get("status") != "pending":
+            return
+        try:
+            member = None
+            async with self._session_factory() as session:
+                if record.get("member_id") is not None:
+                    member = await session.get(Member, record["member_id"])
+                if member is None:
+                    member = await session.scalar(
+                        select(Member).where(Member.role == "admin",
+                                             Member.enabled.is_(True))
+                        .order_by(Member.id).limit(1))
+            if member is None:
+                return
+            handler = getattr(self.notifier, "notify_proposal_status", None)
+            if handler is not None:
+                status = await handler(member, record)
+                delivered = bool((status or {}).get("delivered"))
+                accepted = bool((status or {}).get("accepted"))
+            else:
+                accepted = bool(await self.notifier.notify_proposal(member, record))
+                delivered = False
+            await self.mark_notify_delivered(record["id"], delivered)
+            if not accepted:
+                logger.warning("proposal.notify_not_accepted",
+                               proposal_id=record["id"])
+                await self._audit(record.get("member_id"),
+                                  "proposal.notify_not_accepted",
+                                  record["id"], {"delivered": delivered})
+        except Exception:  # noqa: BLE001 - 通知失败不影响提案创建
+            logger.exception("proposal.notify_created_failed",
+                             proposal_id=record.get("id"))
 
     async def mark_notify_delivered(self, proposal_id: int, delivered: bool) -> None:
         """记录通知送达（F3 超时执行前置校验）。"""
@@ -621,6 +692,20 @@ class ProposalService:
 
     async def approve(self, proposal_id: int, member) -> dict[str, Any]:
         now = _utcnow()
+        async with self._session_factory() as session:
+            existing0 = await session.get(Proposal, proposal_id)
+            if existing0 is None:
+                raise ProposalError(404, "proposal not found")
+            self._assert_access(existing0, member)
+            if existing0.status == "pending":
+                if existing0.expire_at is not None and existing0.expire_at <= now:
+                    await self._cas(session, proposal_id, "pending", "timeout",
+                                    decision_source="expired")
+                    await self._audit(getattr(member, "id", None),
+                                      "proposal.approve_expired", proposal_id, {})
+                    raise ProposalError(410, "proposal has expired")
+                if normalize_grade(existing0.grade) == "L3":
+                    raise ProposalError(422, "L3 提案只提醒不执行，不能批准执行")
         # 起床预备：通用审批只登记次日计划，绝不立即执行（V2.0 6.7）
         async with self._session_factory() as session:
             existing = await session.get(Proposal, proposal_id)
@@ -680,8 +765,7 @@ class ProposalService:
                 "proposal.executed",
                 proposal_id=proposal_id,
                 status="executed",
-                suggestion=trace_suggestion,
-                source=RAG_ACCUMULATION_SOURCE,
+                    source=RAG_ACCUMULATION_SOURCE,
             )
             return updated
 
@@ -698,9 +782,18 @@ class ProposalService:
         if not await self._cas(None, proposal_id, "approved", "executing"):
             raise ProposalError(409, "proposal was already handled")
 
+        # 只执行 guard 规范化后的 actions；reverse/item 元数据按序合并供撤销
+        exec_actions = []
+        for idx, checked in enumerate(getattr(guard, "actions", None) or actions):
+            merged = dict(checked)
+            if idx < len(actions) and isinstance(actions[idx], dict):
+                for key in ("reverse", "target_state", "snapshot", "item_id"):
+                    if key in actions[idx] and key not in merged:
+                        merged[key] = actions[idx][key]
+            exec_actions.append(merged)
         results: list[dict[str, Any]] = []
         ok = True
-        for action in actions:
+        for action in exec_actions:
             payload = dict(action.get("data") or {})
             if action.get("entity_id"):
                 payload["entity_id"] = action["entity_id"]
@@ -751,6 +844,15 @@ class ProposalService:
                     await self.accumulation.maybe_feedback_candidate(proposal_id, member)
                 except Exception:  # noqa: BLE001 - 候选写入失败不影响审批结果
                     logger.exception("proposal.accumulation.feedback_candidate_failed")
+        await self._audit(getattr(member, "id", None), "proposal.approved",
+                          proposal_id, {"status": final_status})
+        if ok and self.context_sink is not None and completed_actions:
+            try:
+                owner = proposal.member_id or getattr(member, "id", None)
+                if owner:
+                    self.context_sink(owner, 0, completed_actions)
+            except Exception:  # noqa: BLE001
+                logger.exception("proposal.context_sink_failed")
         updated = await self.get(proposal_id)
         self._count(final_status)
         await self._publish("proposal.updated", updated)
@@ -758,7 +860,6 @@ class ProposalService:
             "proposal.executed",
             proposal_id=proposal_id,
             status=final_status,
-            suggestion=trace_suggestion,
         )
         return updated
 
@@ -768,6 +869,7 @@ class ProposalService:
             proposal = await session.get(Proposal, proposal_id)
             if proposal is None:
                 raise ProposalError(404, "proposal not found")
+            self._assert_access(proposal, member)
             signatures = self._signatures_of(proposal)
             if not await self._cas(
                 session,
@@ -786,6 +888,8 @@ class ProposalService:
                 await self.accumulation.apply_rejected(proposal)
         elif member is not None:
             await self.record_feedback(member.id, signatures, "proposal", "rejected")
+        await self._audit(getattr(member, "id", None), "proposal.rejected",
+                          proposal_id, {"reason": (reason or "")[:200]})
         updated = await self.get(proposal_id)
         self._count("rejected")
         await self._publish("proposal.updated", updated)
@@ -796,8 +900,11 @@ class ProposalService:
             proposal = await session.get(Proposal, proposal_id)
             if proposal is None:
                 raise ProposalError(404, "proposal not found")
+            self._assert_access(proposal, member)
             if not await self._cas(session, proposal_id, "pending", "cancelled", operated_at=_utcnow(), decision_source="human"):
                 raise ProposalError(409, "proposal was already handled")
+        await self._audit(getattr(member, "id", None), "proposal.cancelled",
+                          proposal_id, {})
         updated = await self.get(proposal_id)
         self._count("cancelled")
         await self._publish("proposal.updated", updated)
@@ -859,13 +966,31 @@ class ProposalService:
             for row in rows:
                 result = _loads(row.execution_result, raw=True)
                 if isinstance(result, dict) and result.get("pending_execution"):
-                    pending.append((row.id, row.member_id, row.grade))
+                    pending.append((row.id, row.member_id, row.grade,
+                                    row.expire_at))
         summary["scanned"] = len(pending)
-        for proposal_id, member_id, grade in pending:
+        settings = self._config.global_settings()
+        l1_enabled = bool((settings.get("m0") or {}).get("l1_enabled", False))
+        paused = _control_paused(settings)
+        for proposal_id, member_id, grade, expire_at in pending:
+            # 复查：过期/L1 关闭/全屋暂停/档位非 L1 一律不自动执行
+            if expire_at is not None and expire_at <= _utcnow():
+                if await self._cas(None, proposal_id, "approved", "timeout",
+                                   decision_source="expired"):
+                    await self._audit(member_id, "proposal.auto_expired",
+                                      proposal_id, {"grade": grade})
+                    summary["skipped"] += 1
+                continue
+            if paused or not l1_enabled or normalize_grade(grade) != "L1":
+                summary["skipped"] += 1
+                continue
             member = None
             if member_id is not None:
                 async with self._session_factory() as session:
                     member = await session.get(Member, member_id)
+                if member is not None and not member.enabled:
+                    summary["skipped"] += 1
+                    continue
             async with self._session_factory() as session:
                 proposal = await session.get(Proposal, proposal_id)
                 actions = _loads(proposal.actions_json) if proposal else []
@@ -885,13 +1010,21 @@ class ProposalService:
             if not await self._cas(None, proposal_id, "approved", "executing"):
                 summary["skipped"] += 1
                 continue
-            ok, results = await self._run_actions(actions)
+            exec_actions = []
+            for idx, checked in enumerate(getattr(guard, "actions", None) or actions):
+                merged = dict(checked)
+                if idx < len(actions) and isinstance(actions[idx], dict):
+                    for key in ("reverse", "target_state", "snapshot", "item_id"):
+                        if key in actions[idx] and key not in merged:
+                            merged[key] = actions[idx][key]
+                exec_actions.append(merged)
+            ok, results = await self._run_actions(exec_actions)
             final_status = "executed" if ok else "failed"
             payload = {
                 "auto_executed": ok,
                 "grade": grade,
                 "results": results,
-                "reverse_actions": self._reverse_actions(actions) if ok else [],
+                "reverse_actions": self._reverse_actions(exec_actions) if ok else [],
             }
             await self._cas(
                 None, proposal_id, "executing", final_status,
@@ -917,6 +1050,7 @@ class ProposalService:
             proposal = await session.get(Proposal, proposal_id)
             if proposal is None:
                 raise ProposalError(404, "proposal not found")
+            self._assert_access(proposal, member)
             status, result = proposal.status, _loads(proposal.execution_result, raw=True)
             signatures = self._signatures_of(proposal)
         if status != "executed" or not isinstance(result, dict):
@@ -950,7 +1084,7 @@ class ProposalService:
         guard = await self._guard.check(reverse, member=member, source="proposal_undo")
         if not guard.passed:
             raise ProposalError(422, f"action guard rejected: {'; '.join(guard.reasons)[:500]}")
-        ok, results = await self._run_actions(reverse)
+        ok, results = await self._run_actions(getattr(guard, "actions", None) or [])
         if not ok:
             await self._audit(getattr(member, "id", None), "proposal.undo_failed",
                               proposal_id, {"results": results})

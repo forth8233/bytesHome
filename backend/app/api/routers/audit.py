@@ -2,7 +2,7 @@ import json
 from typing import Any
 
 from fastapi import APIRouter, Query
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.deps import AdminUser, DbSession
 from app.db.models import AuditLog
@@ -17,6 +17,7 @@ async def list_audit_log(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
+    total = await session.scalar(select(func.count()).select_from(AuditLog)) or 0
     rows = (
         await session.scalars(
             select(AuditLog)
@@ -42,4 +43,4 @@ async def list_audit_log(
                 "created_at": row.created_at.isoformat() if row.created_at else None,
             }
         )
-    return {"items": items, "page": page, "page_size": page_size}
+    return {"items": items, "page": page, "page_size": page_size, "total": total}

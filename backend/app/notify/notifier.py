@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -16,6 +17,52 @@ class MultiNotifier:
 
     async def notify_proposal(self, member, proposal: dict[str, Any]) -> bool:
         return await self._run("notify_proposal", member, proposal)
+
+    def _schedule_flush(self, member_id: int, delay: float) -> None:
+        if member_id in self._flush_tasks:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(
+                self._flush_later(member_id, max(delay, 0.0) + 0.05))
+        except RuntimeError:
+            return
+        self._flush_tasks[member_id] = task
+
+    async def _flush_later(self, member_id: int, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self.flush_pending(member_id)
+        finally:
+            self._flush_tasks.pop(member_id, None)
+
+    async def flush_pending(self, member_id: int) -> bool:
+        """合并补发限流期间积压的提案通知。"""
+        entry = self._pending.pop(member_id, None)
+        if not entry or not entry[1]:
+            return False
+        member, proposals = entry
+        self._suppressed.pop(member_id, None)
+        service = (getattr(member, "notify_service", None) or "").strip()
+        if not service.startswith("notify.") or self._adapter is None \
+                or self._adapter.rest is None:
+            return False
+        lines = [f"另有 {len(proposals)} 条待确认提案："]
+        lines += [f"#{p.get('id')} {p.get('entity_id', '')} "
+                  f"{str(p.get('suggestion') or '')[:60]}"
+                  for p in proposals[:5]]
+        domain, _, service_name = service.partition(".")
+        try:
+            await self._adapter.rest.call_service(
+                domain, service_name, {"message": "\n".join(lines)[:500]})
+        except Exception:  # noqa: BLE001
+            logger.exception("notify.ha.flush_failed", member_id=member_id)
+            return False
+        self._last_sent[member_id] = time.monotonic()
+        return True
+
+    def pending_count(self, member_id: int) -> int:
+        entry = self._pending.get(member_id)
+        return len(entry[1]) if entry else 0
 
     async def notify_proposal_status(self, member, proposal: dict[str, Any]) -> dict[str, bool]:
         """区分 provider_accepted 与 delivered（T21：API 成功不等于用户已收到）。
@@ -73,6 +120,8 @@ class HANotifier:
         self._adapter = adapter
         self._last_sent: dict[int, float] = {}
         self._suppressed: dict[int, int] = {}
+        self._pending: dict[int, tuple[Any, list[dict[str, Any]]]] = {}
+        self._flush_tasks: dict[int, asyncio.Task] = {}
 
     async def notify_proposal(self, member, proposal: dict[str, Any]) -> bool:
         service = (getattr(member, "notify_service", None) or "").strip()
@@ -84,6 +133,10 @@ class HANotifier:
         last = self._last_sent.get(member.id, 0.0)
         if now - last < interval:
             self._suppressed[member.id] = self._suppressed.get(member.id, 0) + 1
+            # 限流不静默丢：入队，间隔到期后合并补发
+            entry = self._pending.setdefault(member.id, (member, []))
+            entry[1].append(dict(proposal))
+            self._schedule_flush(member.id, interval - (now - last))
             return False
 
         suppressed = self._suppressed.pop(member.id, 0)
@@ -106,6 +159,52 @@ class HANotifier:
         self._last_sent[member.id] = now
         return True
 
+    def _schedule_flush(self, member_id: int, delay: float) -> None:
+        if member_id in self._flush_tasks:
+            return
+        try:
+            task = asyncio.get_running_loop().create_task(
+                self._flush_later(member_id, max(delay, 0.0) + 0.05))
+        except RuntimeError:
+            return
+        self._flush_tasks[member_id] = task
+
+    async def _flush_later(self, member_id: int, delay: float) -> None:
+        try:
+            await asyncio.sleep(delay)
+            await self.flush_pending(member_id)
+        finally:
+            self._flush_tasks.pop(member_id, None)
+
+    async def flush_pending(self, member_id: int) -> bool:
+        """合并补发限流期间积压的提案通知。"""
+        entry = self._pending.pop(member_id, None)
+        if not entry or not entry[1]:
+            return False
+        member, proposals = entry
+        self._suppressed.pop(member_id, None)
+        service = (getattr(member, "notify_service", None) or "").strip()
+        if not service.startswith("notify.") or self._adapter is None \
+                or self._adapter.rest is None:
+            return False
+        lines = [f"另有 {len(proposals)} 条待确认提案："]
+        lines += [f"#{p.get('id')} {p.get('entity_id', '')} "
+                  f"{str(p.get('suggestion') or '')[:60]}"
+                  for p in proposals[:5]]
+        domain, _, service_name = service.partition(".")
+        try:
+            await self._adapter.rest.call_service(
+                domain, service_name, {"message": "\n".join(lines)[:500]})
+        except Exception:  # noqa: BLE001
+            logger.exception("notify.ha.flush_failed", member_id=member_id)
+            return False
+        self._last_sent[member_id] = time.monotonic()
+        return True
+
+    def pending_count(self, member_id: int) -> int:
+        entry = self._pending.get(member_id)
+        return len(entry[1]) if entry else 0
+
     async def notify_proposal_status(self, member, proposal: dict[str, Any]) -> dict[str, bool]:
         accepted = await self.notify_proposal(member, proposal)
         # HA notify 服务无送达回执，只能确认已接受
@@ -124,6 +223,11 @@ class HANotifier:
         )
         now = time.monotonic()
         if now - self._last_sent.get(member.id, 0.0) < interval:
+            entry = self._pending.setdefault(member.id, (member, []))
+            entry[1].append({"id": "-", "entity_id": entity_id,
+                             "suggestion": f"[告警] {suggestion}"})
+            self._schedule_flush(
+                member.id, interval - (now - self._last_sent.get(member.id, 0.0)))
             return False
 
         message = f"[{risk_level}][告警] {entity_id}: {str(suggestion or '')[:120]}"

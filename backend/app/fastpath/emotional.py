@@ -103,6 +103,12 @@ def match_emotional(
         return None
     if any(word in normalized for word in _NEGATIVE_WORDS):
         return None
+    # 感受词否定前缀（不亮/不太亮/不闷/没那么热）不反向执行，落慢路径；
+    # 「空气不流通/不新鲜」是感受词本身，豁免
+    if not any(w in normalized for w in ("不流通", "不新鲜")) and re.search(
+            r"(不|没)(太|怎么|很|那么)?(亮|暗|闷|冷|热|凉|干|潮|湿|臭|黑)",
+            normalized):
+        return None
     if _QUESTION_RE.search(normalized):
         return None
     if any(word in normalized for word in _ACTION_HINT_WORDS):

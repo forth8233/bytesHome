@@ -245,7 +245,8 @@ class HomecomingService:
                         "proposal_id": None, "already_recorded": True}
             if not shadow:
                 # 冷却期内不重复建提案（周期评估重复调用）
-                cutoff = now - timedelta(minutes=float(cfg["cooldown_minutes"]))
+                from app.core.timeutil import dedupe_cutoff_utc
+                cutoff = dedupe_cutoff_utc(now, timedelta(minutes=float(cfg["cooldown_minutes"])))
                 recent = await session.scalar(
                     select(AuditLog.id).where(
                         AuditLog.action == "homecoming.triggered",

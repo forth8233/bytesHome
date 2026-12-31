@@ -66,7 +66,7 @@ class ChannelDispatcher:
         self._loop = loop
         self._queue: asyncio.Queue[InboundMessage] = asyncio.Queue(maxsize=MAX_QUEUE)
         self._adapters: dict[str, ChannelAdapter] = {}
-        self._sessions: dict[tuple[str, str], int] = {}
+        self._sessions: dict[tuple[str, str, int], int] = {}
         self._busy: set[tuple[str, str]] = set()
         self._worker: asyncio.Task | None = None
         self._stop = asyncio.Event()
@@ -162,10 +162,6 @@ class ChannelDispatcher:
         text = (msg.text or "").strip()[:MAX_TEXT]
         if not text:
             return
-        key = (msg.channel, msg.chat_id)
-        if key in self._busy:
-            await self._send(msg.channel, msg.chat_id, OutboundMessage(text=_BUSY_TEXT))
-            return
         if not self._allow_rate(msg):
             await self._send(
                 msg.channel, msg.chat_id, OutboundMessage(text="消息太频繁，请稍后再发。")
@@ -187,6 +183,11 @@ class ChannelDispatcher:
             )
             return
 
+        # 群聊会话键含 member_id：同群不同成员不共享会话/忙碌锁
+        key = (msg.channel, msg.chat_id, member.id)
+        if key in self._busy:
+            await self._send(msg.channel, msg.chat_id, OutboundMessage(text=_BUSY_TEXT))
+            return
         if _HELP_RE.match(text):
             await self._send(msg.channel, msg.chat_id, OutboundMessage(text=_HELP_TEXT))
             return
@@ -205,13 +206,22 @@ class ChannelDispatcher:
 
         self._busy.add(key)
         try:
-            result = await self._chat.chat(
-                member,
-                text,
-                self._sessions.get(key),
-                channel=msg.channel,
-                channel_ref=msg.chat_id,
-            )
+            try:
+                result = await self._chat.chat(
+                    member,
+                    text,
+                    self._sessions.get(key),
+                    channel=msg.channel,
+                    channel_ref=msg.chat_id,
+                )
+            except Exception as exc:
+                # 404 会话失效：清缓存重试一次（新建会话）
+                if getattr(exc, "status_code", None) != 404:
+                    raise
+                self._sessions.pop(key, None)
+                result = await self._chat.chat(
+                    member, text, None,
+                    channel=msg.channel, channel_ref=msg.chat_id)
         except Exception as exc:  # noqa: BLE001 - 如实告知，不吞异常
             self.counters["failed"] += 1
             logger.exception("channel.chat_failed", channel=msg.channel, member_id=member.id)
@@ -227,6 +237,8 @@ class ChannelDispatcher:
         session_id = result.get("session_id")
         if isinstance(session_id, int):
             self._sessions[key] = session_id
+            while len(self._sessions) > 1000:
+                self._sessions.pop(next(iter(self._sessions)), None)
         self.counters["handled"] += 1
         await self._send(msg.channel, msg.chat_id, render_reply(result))
 

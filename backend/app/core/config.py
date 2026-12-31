@@ -20,6 +20,7 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "home-agent"
+    app_env: str = "dev"  # APP_ENV=production 时默认密钥拒绝启动
     ha_base_url: str = "http://127.0.0.1:8123"
     ha_token: str = ""
 
@@ -42,6 +43,10 @@ class Settings(BaseSettings):
     chat_timeout_seconds: float = 120.0
     chat_slow_path_limit_per_minute: int = 20
     ha_call_timeout_seconds: float = 15.0
+
+    @property
+    def secret_key_is_default(self) -> bool:
+        return self.app_secret_key == "dev-secret-change-me"
 
     @property
     def cors_origin_list(self) -> list[str]:

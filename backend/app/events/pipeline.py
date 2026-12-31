@@ -109,7 +109,7 @@ class EventPipeline:
         detected = detect_emergency(
             event.entity_id, (raw.new_state or {}).get("attributes"), event.new_state)
         if detected is not None:
-            set_emergency(*detected)
+            set_emergency(*detected, event.entity_id)
         # 隐式负反馈：执行后 10 分钟内 origin=human 的反向操作（失败隔离）
         if self._session_factory is not None:
             try:

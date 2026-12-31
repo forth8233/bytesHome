@@ -198,7 +198,7 @@ def test_delete_automation(client, auth_headers, ha) -> None:
 
 def test_activate_ha_scene(client, auth_headers, ha) -> None:
     response = client.post(
-        "/api/scenes/ha/scene.hui_jia/activate", headers=auth_headers
+        "/api/scenes/ha/scene.hui_jia/activate?confirm=true", headers=auth_headers
     )
 
     assert response.status_code == 200, response.text
@@ -254,7 +254,7 @@ def test_entity_outside_whitelist_is_rejected(client, auth_headers, ha) -> None:
     )
 
     response = client.post(
-        "/api/scenes/ha/scene.hui_jia/activate", headers=auth_headers
+        "/api/scenes/ha/scene.hui_jia/activate?confirm=true", headers=auth_headers
     )
 
     assert response.status_code == 403   # ActionGuard 拦截：白名单外实体

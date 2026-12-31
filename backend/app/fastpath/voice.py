@@ -2087,7 +2087,15 @@ class VoiceParser:
             value = self._value_text(target, spec.name)
             if not value:
                 return f"{prefix}{label}暂时读取不到。"
-            return f"{prefix}{label}为{value}{spec.unit}。"
+            unit = spec.unit
+            if unit in ("°F", "℉", "°C", "℃"):
+                try:
+                    if unit in ("°F", "℉"):
+                        value = _format_number((float(value) - 32) * 5 / 9)
+                    unit = " 度"
+                except ValueError:
+                    pass
+            return f"{prefix}{label}为{value}{unit}。"
         dtype = target.capability.device_type
         if dtype in ("coverCurtain", "coverWindow"):
             return self._cover_query_reply(target, prefix)
@@ -2148,7 +2156,7 @@ class VoiceParser:
 
     def _light_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
-            return f"{prefix}已关闭。"
+            return f"{prefix}关着。"
         parts: list[str] = []
         brightness = self._number_text(target, "brightness")
         if brightness:
@@ -2160,7 +2168,7 @@ class VoiceParser:
         if rgb:
             parts.append(f"颜色值为（{rgb}）")
         if not parts:
-            return f"{prefix}已打开。"
+            return f"{prefix}开着。"
         return prefix + parts[0] + "".join(f"、{part}" for part in parts[1:]) + "。"
 
     def _cover_query_reply(self, target: VoiceEntity, prefix: str) -> str:
@@ -2170,7 +2178,7 @@ class VoiceParser:
             return f"{prefix}不支持查询功能。"
         if position:
             if float(position) <= 0:
-                return f"{prefix}已关闭。"
+                return f"{prefix}关着。"
             if tilt:
                 return f"{prefix}已打开{position}%，倾斜角度{tilt}%。"
             return f"{prefix}已打开{position}%。"
@@ -2179,7 +2187,7 @@ class VoiceParser:
 
     def _climate_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
-            return f"{prefix}已关闭。"
+            return f"{prefix}关着。"
         temp = self._number_text(target, "targetTemp")
         mode = self._value_text(target, "hvacMode") or self._value_text(target, "presetMode")
         speed = self._value_text(target, "fanMode") or self._value_text(target, "fanSpeed") or self._value_text(target, "presetMode")
@@ -2197,30 +2205,30 @@ class VoiceParser:
         elif swing_mode:
             parts.append(f"摆风为{swing_mode}")
         if not parts:
-            return f"{prefix}已打开。"
+            return f"{prefix}开着。"
         return prefix + "、".join(parts) + "。"
 
     def _heating_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
-            return f"{prefix}已关闭。"
+            return f"{prefix}关着。"
         temp = self._number_text(target, "targetTemp")
         if not temp:
-            return f"{prefix}已打开。"
+            return f"{prefix}开着。"
         return f"{prefix}温度为{temp}℃。"
 
     def _air_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
-            return f"{prefix}已关闭。"
+            return f"{prefix}关着。"
         speed = self._value_text(target, "fanMode") or self._value_text(target, "fanSpeed") or self._value_text(target, "presetMode")
         if not speed:
-            return f"{prefix}已打开。"
+            return f"{prefix}开着。"
         spec = target.capability.spec("fanMode") or target.capability.spec("fanSpeed") or target.capability.spec("presetMode")
         unit = spec.unit if spec is not None else ""
         return f"{prefix}风速为{speed}{unit}。"
 
     def _media_query_reply(self, target: VoiceEntity, prefix: str) -> str:
         if not self._on(target):
-            return f"{prefix}已关闭。"
+            return f"{prefix}关着。"
         volume = self._number_text(target, "volumeLevel")
         source = self._value_text(target, "source")
         parts: list[str] = []
@@ -2229,7 +2237,7 @@ class VoiceParser:
         if source:
             parts.append(f"音源为{source}")
         if not parts:
-            return f"{prefix}已打开。"
+            return f"{prefix}开着。"
         return prefix + "、".join(parts) + "。"
 
     def _sensor_query_reply(self, target: VoiceEntity, prefix: str) -> str:
@@ -2239,6 +2247,13 @@ class VoiceParser:
             return f"{prefix}暂时读取不到。"
         abbr = _sensor_abbr(target)
         unit = spec.unit if spec is not None else ""
+        if unit in ("°F", "℉", "°C", "℃"):
+            try:
+                if unit in ("°F", "℉"):
+                    value = _format_number((float(value) - 32) * 5 / 9)
+                unit = " 度"
+            except ValueError:
+                pass
         if not abbr:
             return f"{prefix}数值为{value}{unit}。"
         return f"{prefix}{abbr}值为{value}{unit}。"

@@ -391,7 +391,8 @@ class _NotifierAdapter:
 
 async def _reminder_recently_sent(session: AsyncSession, kind: str, level: int,
                                   now: datetime) -> bool:
-    cutoff = now - timedelta(seconds=REMINDER_COOLDOWN_SECONDS)
+    from app.core.timeutil import dedupe_cutoff_utc
+    cutoff = dedupe_cutoff_utc(now, timedelta(seconds=REMINDER_COOLDOWN_SECONDS))
     row = await session.scalar(
         select(AuditLog.id).where(
             AuditLog.action == "reminder.sent",
@@ -419,34 +420,40 @@ async def run_wiring_cycle(session_factory, adapter, config, *, proposal_service
             context = await build_trigger_context(
                 session, states, config, now=current, prev_presence=prev_presence)
             result["presence"] = context["presence"]
-            result["triggers"] = await evaluate_adjustment_triggers(
-                session, now=current, context=context, proposal_service=proposal_service)
-            # F9 离家两阶段（影子默认开；有人回家作废/恢复也在此处理）
-            result["leave_home"] = await evaluate_leave_home(
+            # 每场景独立 try：单场景失败不拖垮其余场景
+            async def _scene(name, coro_factory):
+                try:
+                    result[name] = await coro_factory()
+                except Exception:  # noqa: BLE001
+                    logger.exception("wiring.scene_failed", scene=name)
+                    result[name] = {"error": f"{name}_failed"}
+
+            await _scene("triggers", lambda: evaluate_adjustment_triggers(
                 session, now=current, context=context,
-                proposal_service=proposal_service)
-            # M2/M3 场景：仅已配置实体接管时评估（影子默认开，未配置不打扰）
+                proposal_service=proposal_service))
+            await _scene("leave_home", lambda: evaluate_leave_home(
+                session, now=current, context=context,
+                proposal_service=proposal_service))
             if context.get("homecoming_takeover"):
-                result["homecoming"] = await HomecomingService(
+                await _scene("homecoming", lambda: HomecomingService(
                     session_factory=session_factory, config=config,
                     proposal_service=proposal_service,
-                    adapter=adapter).evaluate(current, context)
+                    adapter=adapter).evaluate(current, context))
             if context.get("night_light_takeover"):
-                result["night_light"] = await NightLightService(
+                await _scene("night_light", lambda: NightLightService(
                     session_factory=session_factory, config=config,
                     proposal_service=proposal_service,
-                    adapter=adapter).evaluate(current, context)
+                    adapter=adapter).evaluate(current, context))
             if context.get("wake_up_takeover"):
-                result["wake_up"] = await WakeUpService(
+                await _scene("wake_up", lambda: WakeUpService(
                     session_factory=session_factory, config=config,
                     proposal_service=proposal_service,
-                    adapter=adapter).evaluate(current, context)
-            # M4 舒适类：已配置实体逐场景评估（影子默认开 + 6.10 仲裁）
+                    adapter=adapter).evaluate(current, context))
             if context.get("comfort_takeover"):
-                result["comfort"] = await ComfortService(
+                await _scene("comfort", lambda: ComfortService(
                     session_factory=session_factory, config=config,
                     proposal_service=proposal_service,
-                    adapter=adapter).evaluate_all(current, context)
+                    adapter=adapter).evaluate_all(current, context))
         except Exception:  # noqa: BLE001
             logger.exception("wiring.triggers_failed")
         # M1 睡前收尾周期评估（信号快照组装；影子默认开，失败隔离）
@@ -554,7 +561,7 @@ async def run_wiring_cycle(session_factory, adapter, config, *, proposal_service
                 outcome = await care_service.evaluate_and_dispatch(
                     [event], _contacts_for(event), now=current)
                 care_results.append(outcome)
-                delivered += int(outcome.get("delivered") or 0)
+                delivered += int(outcome.get("sent") or outcome.get("delivered") or 0)
             result["care"] = {
                 "mode": care_results[0]["mode"] if care_results else "idle",
                 "events": events, "results": care_results,

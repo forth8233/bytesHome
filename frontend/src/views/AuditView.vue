@@ -16,6 +16,21 @@ const auditPage = ref(1)
 const auditPageSize = 50
 const auditLoading = ref(false)
 const auditError = ref('')
+const careEventId = ref('')
+const careAcking = ref(false)
+async function ackCare() {
+  if (!careEventId.value.trim()) return
+  careAcking.value = true
+  try {
+    await api.post(`/safety/${encodeURIComponent(careEventId.value.trim())}/ack`)
+    message.success('已认领看护事件，升级链已停止')
+    careEventId.value = ''
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    careAcking.value = false
+  }
+}
 
 const okTag = (ok) =>
   h(NTag, { size: 'small', type: ok ? 'success' : 'error' }, {
@@ -51,7 +66,8 @@ const auditColumns = [
   },
 ]
 
-const auditHasNext = computed(() => auditItems.value.length === auditPageSize)
+const auditTotal = ref(0)
+const auditHasNext = computed(() => auditPage.value * auditPageSize < auditTotal.value)
 
 async function loadHealth() {
   healthLoading.value = true
@@ -74,6 +90,7 @@ async function loadAudit(page = auditPage.value) {
       params: { page, page_size: auditPageSize },
     })
     auditItems.value = data.items || []
+    auditTotal.value = data.total ?? auditItems.value.length
     auditPage.value = page
   } catch (error) {
     auditError.value = errorMessage(error)
@@ -169,6 +186,13 @@ onMounted(refreshAll)
       </n-spin>
     </n-card>
 
+    <n-card class="section-card" size="small" title="看护事件认领">
+      <n-space align="center">
+        <n-input v-model:value="careEventId" placeholder="看护事件 ID（通知中附带）" style="width: 320px" />
+        <n-button type="primary" :loading="careAcking" @click="ackCare">认领并停止升级</n-button>
+      </n-space>
+    </n-card>
+
     <n-card class="section-card" size="small" title="审计日志">
       <n-alert v-if="auditError" type="error" title="审计日志加载失败">
         {{ auditError }}
@@ -190,7 +214,7 @@ onMounted(refreshAll)
         <n-button size="small" :disabled="auditPage <= 1 || auditLoading" @click="loadAudit(auditPage - 1)">
           上一页
         </n-button>
-        <span class="muted">第 {{ auditPage }} 页</span>
+        <span class="muted">第 {{ auditPage }} 页 · 共 {{ auditTotal }} 条</span>
         <n-button size="small" :disabled="!auditHasNext || auditLoading" @click="loadAudit(auditPage + 1)">
           下一页
         </n-button>

@@ -12,7 +12,7 @@ from app.services.audit import add_audit
 router = APIRouter(prefix="/api/timers", tags=["timers"])
 
 
-def _task_dict(task: ScheduledTask, username: str = "") -> dict[str, Any]:
+def _task_dict(task: ScheduledTask, username: str = "", user=None) -> dict[str, Any]:
     return {
         "id": task.id,
         "kind": task.kind,
@@ -27,6 +27,9 @@ def _task_dict(task: ScheduledTask, username: str = "") -> dict[str, Any]:
         "username": username,
         "source_channel": task.source_channel or "",
         "source_ref": task.source_ref or "",
+        "can_cancel": bool(user is not None and task.status == "pending"
+                           and (user.role == "admin"
+                                or task.member_id == user.id)),
     }
 
 
@@ -37,6 +40,8 @@ async def list_timers(
     status_filter: str | None = Query(default="pending", max_length=16),
 ) -> dict[str, Any]:
     stmt = select(ScheduledTask).order_by(ScheduledTask.run_at)
+    if user.role != "admin":
+        stmt = stmt.where(ScheduledTask.member_id == user.id)
     if status_filter:
         stmt = stmt.where(ScheduledTask.status == status_filter)
     rows = (await session.scalars(stmt)).all()
@@ -48,7 +53,7 @@ async def list_timers(
             )
         ).all()
     }
-    return {"items": [_task_dict(row, members.get(row.member_id or 0, "")) for row in rows]}
+    return {"items": [_task_dict(row, members.get(row.member_id or 0, ""), user) for row in rows]}
 
 
 @router.get("/runs")
@@ -59,6 +64,8 @@ async def list_runs(
     limit: int = Query(default=50, ge=1, le=200),
 ) -> dict[str, Any]:
     stmt = select(ScheduledRun).order_by(ScheduledRun.id.desc()).limit(limit)
+    if user.role != "admin":
+        stmt = stmt.where(ScheduledRun.member_id == user.id)
     if task_id is not None:
         stmt = stmt.where(ScheduledRun.task_id == task_id)
     runs = (await session.scalars(stmt)).all()
@@ -91,17 +98,22 @@ async def list_runs(
 
 @router.delete("/{task_id}")
 async def cancel_timer(
-    user: AdminUser,
+    user: CurrentUser,
     session: DbSession,
     task_id: int,
 ) -> dict[str, str]:
     task = await session.get(ScheduledTask, task_id)
-    if task is None:
+    if task is None or (user.role != "admin" and task.member_id != user.id):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "定时任务不存在")
     if task.status != "pending":
         raise HTTPException(status.HTTP_409_CONFLICT, "仅待执行的定时可取消")
-    task.status = "cancelled"
-    task.result_text = "已提前取消"
+    from sqlalchemy import update as _update
+    result = await session.execute(
+        _update(ScheduledTask)
+        .where(ScheduledTask.id == task_id, ScheduledTask.status == "pending")
+        .values(status="cancelled", result_text="已提前取消"))
+    if not result.rowcount:
+        raise HTTPException(status.HTTP_409_CONFLICT, "仅待执行的定时可取消")
     add_audit(
         session,
         member_id=user.id,

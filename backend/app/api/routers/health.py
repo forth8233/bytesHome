@@ -64,6 +64,22 @@ async def health_components(_: AdminUser, request: Request,
     pipeline = getattr(state, "event_pipeline", None)
     space_sink = getattr(state, "space_memory_sink", None)
     care = settings.get("care") or {}
+    from app.core.config import get_settings as _get_settings
+
+    rules = config.whitelist()
+    snapshot = await ha.cache.snapshot() if hasattr(ha, "cache") else {}
+    signal_domains = ("person", "device_tracker", "binary_sensor", "sun",
+                      "sensor")
+    signal_coverage = {
+        domain: {
+            "observed_pattern": any(
+                pat.startswith(f"{domain}.") for pat in rules.entity_observe),
+            "cached": sum(1 for eid in snapshot
+                          if eid.split(".", 1)[0] == domain),
+        }
+        for domain in signal_domains
+    }
+    heartbeat = getattr(state, "heartbeat", None)
     return {
         "database": {"ok": database_ok},
         "ha": {"connected": ha.connected,
@@ -100,4 +116,14 @@ async def health_components(_: AdminUser, request: Request,
         "weekly_digest": settings.get("weekly_digest") or {},
         "bedtime_shadow_mode": bool(
             (settings.get("bedtime") or {}).get("shadow_mode", True)),
+        "signals": signal_coverage,
+        "security": {
+            "secret_key_is_default": _get_settings().secret_key_is_default,
+            "app_env": _get_settings().app_env,
+        },
+        "heartbeat": {
+            "last_beat_at": getattr(heartbeat, "last_beat_at", None),
+            "alert_due": bool(getattr(heartbeat, "alert_due", False)),
+        } if heartbeat is not None else {"last_beat_at": None,
+                                         "alert_due": False},
     }

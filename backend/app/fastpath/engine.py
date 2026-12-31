@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import fnmatch
 import json
 import re
@@ -114,6 +115,7 @@ class RouteResult:
     candidates: list[dict[str, Any]] = field(default_factory=list)
     hint: dict[str, Any] | None = None
     confidence: float = 0.0
+    side_effect: bool = False  # 已产生设备/提案/定时副作用，失败不得回退慢路径重执行
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -126,6 +128,7 @@ class RouteResult:
             "proposal": self.proposal,
             "candidates": self.candidates,
             "confidence": self.confidence,
+            "side_effect": self.side_effect,
         }
 
 
@@ -195,6 +198,50 @@ class FastPathEngine:
         self._counter_store: CounterStore | None = None
         self._candidate_store: CandidateRuleStore | None = None
         self._quarantined_entries = 0
+        self._route_locks: dict[tuple[int, int], asyncio.Lock] = {}
+        from app.fastpath.lexicon_governance import LexiconWatcher
+        from app.fastpath.voice_import import SEED_PATH, load_seed_entries
+
+        self._lexicon_watcher = LexiconWatcher(
+            SEED_PATH, lambda path: load_seed_entries(path))
+        self._lexicon_check_at = 0.0
+
+    def _prune_state(self, cap: int = 1000) -> None:
+        """状态无界增长防护：过期先清，仍超上限按插入序淘汰最旧。"""
+        now = time.monotonic()
+        for store in (self._pending, self._last, self._last_voice,
+                      self._last_executed):
+            expired = [k for k, v in store.items()
+                       if isinstance(v, dict) and v.get("expires", now + 1) < now]
+            for k in expired:
+                store.pop(k, None)
+            while len(store) > cap:
+                store.pop(next(iter(store)), None)
+        while len(self._rate) > cap:
+            self._rate.pop(next(iter(self._rate)), None)
+
+    async def _maybe_reload_lexicon(self) -> None:
+        """LexiconWatcher 接线：种子词库文件变化时重新 seed + reload（节流）。"""
+        now = time.monotonic()
+        if now - self._lexicon_check_at < 30:
+            return
+        self._lexicon_check_at = now
+        try:
+            changed = await asyncio.to_thread(self._lexicon_watcher.check)
+        except Exception:  # noqa: BLE001
+            logger.exception("fast_path.lexicon_watch_failed")
+            return
+        if changed is None:
+            return
+        try:
+            from app.fastpath.voice_import import seed_pdf_entries
+
+            async with self._session_factory() as session:
+                await seed_pdf_entries(session)
+                await session.commit()
+            await self.reload()
+        except Exception:  # noqa: BLE001 - 热更新失败保留旧版
+            logger.exception("fast_path.lexicon_hot_reload_failed")
 
     async def reload(self) -> None:
         async with self._session_factory() as session:
@@ -229,7 +276,7 @@ class FastPathEngine:
                     .order_by(VoiceGroupList.id)
                 )
             ).all()
-        self._aliases = [
+        new_aliases = [
             AliasRecord(
                 entity_id=row.entity_id,
                 alias=row.alias,
@@ -245,8 +292,15 @@ class FastPathEngine:
             rule = scene_from_row(row)
             if rule is not None:
                 rules.append(rule)
+        # 原子替换：全部构建成功后一次切换，构建失败保留旧快照
+        old_aliases = self._aliases
+        self._aliases = new_aliases
+        try:
+            self._reload_voice(voice_rows, profile_rows, group_rows)
+        except Exception:
+            self._aliases = old_aliases
+            raise
         self._rules = rules
-        self._reload_voice(voice_rows, profile_rows, group_rows)
         logger.info(
             "fast_path.reloaded",
             aliases=len(self._aliases),
@@ -301,6 +355,13 @@ class FastPathEngine:
         self._quarantined_entries = len(quarantined)
         try:
             lexicon = VoiceLexicon.from_entries(entries)
+            self._seed_lexicon = lexicon
+            # 仅种子词库（否定/时间/感受）时不激活 voice parser：
+            # 词表不全会误 reject 正常指令；种子词仍供拦截/感受层使用。
+            if not any(e.source != "pdf" for e in entries):
+                self._voice = None
+                self._voice_entries = len(entries)
+                return
             parser = VoiceParser(
                 lexicon,
                 self._aliases,
@@ -321,12 +382,26 @@ class FastPathEngine:
             merged.update(value)
         return merged
 
+    def _strip_entity_names(self, text: str) -> str:
+        """拦截检查前剥掉已知实体名：别名含否定/时间词（不要灯/晚上灯）
+        是名字的一部分，不触发拦截。"""
+        probe = text
+        names = sorted(
+            {a.alias for a in self._aliases}
+            | {a.display_name for a in self._aliases if a.display_name},
+            key=len, reverse=True)
+        for name in names:
+            if name and len(name) >= 2 and name in probe:
+                probe = probe.replace(name, "设备")
+        return probe
+
     def _lexicon_words(self, attr: str) -> dict[str, str]:
         """词库新子库词表（negation/time/feeling），供拦截与感受层消费。
 
         词库未加载（冷启动无种子行）时返回空表，代码内规则仍生效。
         """
-        lexicon = getattr(self._voice, "_lexicon", None)
+        lexicon = getattr(self._voice, "_lexicon", None) or getattr(
+            self, "_seed_lexicon", None)
         words = getattr(lexicon, attr, None)
         return dict(words) if isinstance(words, dict) else {}
 
@@ -348,7 +423,8 @@ class FastPathEngine:
 
         base = Path(str(learning_dir))
         self._miss_store = MissStore(base / "misses.jsonl")
-        self._counter_store = CounterStore(base / "counters.json")
+        self._counter_store = CounterStore(base / "counters.json",
+                                           min_interval_seconds=5.0)
         self._candidate_store = CandidateRuleStore(base / "candidates.json")
         saved = self._counter_store.load()
         for key, value in (saved.get("counters") or {}).items():
@@ -356,20 +432,61 @@ class FastPathEngine:
         for key, value in (saved.get("fallback_reasons") or {}).items():
             self._fallback_reasons[key] = max(self._fallback_reasons[key], int(value))
 
-    def propose_candidate(self, phrase: str, actions: list[dict], source: str = "slow_path"):
+    def propose_candidate(self, phrase: str, actions: list[dict],
+                          source: str = "slow_path",
+                          member_id: int | None = None):
         """慢路径成功指令回流候选规则；显式确认前永不自动执行。"""
         self._ensure_learning()
         if self._candidate_store is None:
             return None
-        return self._candidate_store.propose(phrase, actions, source)
+        try:
+            return self._candidate_store.propose(
+                phrase, actions, source, member_id=member_id)
+        except ValueError:
+            return None
+
+    async def confirm_candidate_checked(self, phrase: str, member=None) -> bool:
+        """确认前过 ActionGuard 校验 actions（白名单/权限/风险）。"""
+        self._ensure_learning()
+        if self._candidate_store is None:
+            return False
+        pending = [r for r in self._candidate_store.list_pending()
+                   if r.get("phrase") == phrase.strip()]
+        if not pending:
+            # 已确认幂等
+            return self._candidate_store.confirm(phrase)
+        rule = pending[0]
+        guard = await self._guard.check(
+            rule.get("actions") or [], member=member,
+            source="candidate_confirm")
+        if not guard.passed or guard.requires_confirm:
+            return False
+        ok = self._candidate_store.confirm(
+            phrase, member_id=rule.get("member_id"))
+        if ok:
+            await self._audit(member, "candidate.confirmed", target=phrase[:80],
+                              detail={"member_id": rule.get("member_id")})
+        return ok
 
     def confirm_candidate(self, phrase: str) -> bool:
         self._ensure_learning()
-        return bool(self._candidate_store and self._candidate_store.confirm(phrase))
+        return bool(self._candidate_store
+                    and self._candidate_store.confirm(phrase))
 
     def reject_candidate(self, phrase: str) -> bool:
         self._ensure_learning()
-        return bool(self._candidate_store and self._candidate_store.reject(phrase))
+        return bool(self._candidate_store
+                    and self._candidate_store.reject(phrase))
+
+    async def reject_candidate_checked(self, phrase: str, member=None) -> bool:
+        self._ensure_learning()
+        if self._candidate_store is None:
+            return False
+        ok = self._candidate_store.reject(phrase)
+        if ok:
+            await self._audit(member, "candidate.rejected", target=phrase[:80],
+                              detail={})
+        return ok
 
     def list_candidates(self) -> list[dict[str, Any]]:
         self._ensure_learning()
@@ -385,7 +502,14 @@ class FastPathEngine:
         channel_ref: str = "",
     ) -> RouteResult | None:
         self._ensure_learning()
+        self._prune_state()
+        await self._maybe_reload_lexicon()
+        if getattr(member, "enabled", True) is False:
+            return RouteResult(status="denied", reply="该成员已被禁用。")
         original = text
+        self._route_channel = channel
+        self._route_side_effect = False
+        fallback_before = dict(self._fallback_reasons)
         rewritten_ctx: ShortContext | None = None
         if not text.strip().startswith("/"):
             known = {a.alias for a in self._aliases} | {a.display_name for a in self._aliases}
@@ -395,7 +519,7 @@ class FastPathEngine:
                 text = corrected
             # 会话内优先；新建对话/渠道切换导致 session 变化时，同成员回退最近一条。
             ctx = self._context.get(member.id, session_id or 0) or (
-                self._context.get_member_latest(member.id)
+                self._context.get_member_latest(member.id, channel=channel)
             )
             if ctx is not None:
                 rewritten = resolve_reference(text, ctx)
@@ -403,26 +527,26 @@ class FastPathEngine:
                     self._counters["context_resolved"] += 1
                     rewritten_ctx = ctx
                     text = rewritten
-            # 已确认候选规则：精确说法命中才执行，仍过 ActionGuard
-            if self._candidate_store is not None:
-                for rule in self._candidate_store.confirmed_rules():
-                    if rule.get("phrase") == text.strip():
-                        guard = await self._guard.check(
-                            rule.get("actions") or [], member=member,
-                            source="chat_fast_path_candidate",
-                        )
-                        if guard.passed and not guard.requires_confirm:
-                            intent = ParsedIntent(kind="control", original=text)
-                            result = await self._execute(
-                                member, intent, guard.actions,
-                                (member.id, session_id or 0),
-                            )
-                            result.confidence = 0.9
-                            return result
-                        break
-        result = await self._route_inner(
-            member, text, session_id, channel=channel, channel_ref=channel_ref
-        )
+        lock_key = (member.id, session_id or 0)
+        lock = self._route_locks.setdefault(lock_key, asyncio.Lock())
+        if len(self._route_locks) > 500:
+            for stale in [k for k, v in self._route_locks.items()
+                          if not v.locked() and k != lock_key][:250]:
+                self._route_locks.pop(stale, None)
+        try:
+            async with lock:
+                result = await self._route_inner(
+                    member, text, session_id, channel=channel,
+                    channel_ref=channel_ref
+                )
+        except Exception:  # noqa: BLE001
+            if getattr(self, "_route_side_effect", False):
+                # 已产生副作用后失败：绝不回退慢路径重复执行
+                logger.exception("fast_path.failed_after_side_effect")
+                return RouteResult(
+                    status="error", side_effect=True,
+                    reply="操作可能已部分执行，为避免重复执行已停止，请查看设备状态确认。")
+            raise
         if result is None and rewritten_ctx is not None:
             # 改写文本（实体名）解析失败时，按上下文 entity_id 直达执行简单
             # 开关指代句，不依赖别名/显示名能否被文法重新解析。
@@ -431,11 +555,13 @@ class FastPathEngine:
             )
         if result is None:
             if self._miss_store is not None:
-                reason = (
-                    self._fallback_reasons.most_common(1)[0][0]
-                    if self._fallback_reasons else "no_match"
-                )
-                self._miss_store.record(original, reason, member_id=member.id)
+                # miss reason 只用本次新增原因；拦截类不记 miss
+                # （clarify/denied 有 result，本就不进 miss）
+                new_reasons = [k for k, v in self._fallback_reasons.items()
+                               if v > fallback_before.get(k, 0)]
+                reason = new_reasons[0] if new_reasons else "no_match"
+                if not reason.startswith("intercepted"):
+                    self._miss_store.record(original, reason, member_id=member.id)
         else:
             if result.status == "executed" and result.actions:
                 entity_id = str(result.actions[0].get("entity_id") or "")
@@ -495,7 +621,27 @@ class FastPathEngine:
             area_id=area_id,
             area_name=self._area_name(area_id) if area_id else None,
             last_action=dict(first),
+            channel=getattr(self, "_route_channel", "") or "",
+            entity_ids=[str(a.get("entity_id")) for a in actions
+                        if a.get("entity_id")],
         ))
+
+    def remember_external(self, member_id: int, session_id: int | None,
+                          actions: list[dict[str, Any]],
+                          channel: str = "") -> None:
+        """慢路径/提案/定时/场景执行后回写上下文，统一指代承接。"""
+        if not actions:
+            return
+        self._route_channel = channel
+        self._remember_context((member_id, session_id or 0), actions)
+
+    def clear_context(self, member_id: int, session_id: int) -> None:
+        self._context.clear(member_id, session_id)
+        key = (member_id, session_id)
+        self._pending.pop(key, None)
+        self._last.pop(key, None)
+        self._last_voice.pop(key, None)
+        self._last_executed.pop(key, None)
 
     _REFERENCE_SERVICES = {
         # verb 类别 -> domain -> service；安防域（lock/alarm/camera）不在此直达。
@@ -572,7 +718,8 @@ class FastPathEngine:
         # 前置拦截：否定/撤销/安防指令绝不进执行解析，落慢路径理解完整语义。
         # 斜杠命令是结构化显式指令，不拦截。
         if not text.strip().startswith("/"):
-            blocked = detect_negation(text, self._lexicon_words("negation_words"))
+            blocked = detect_negation(self._strip_entity_names(text),
+                                      self._lexicon_words("negation_words"))
             if blocked is not None and blocked.kind == "undo":
                 undone = await self._try_undo(member, key, started)
                 if undone is not None:
@@ -585,7 +732,7 @@ class FastPathEngine:
                     "fast_path.intercepted",
                     kind=blocked.kind,
                     marker=blocked.marker,
-                    text=text[:80],
+                    text_len=len(text),
                 )
                 return None
 
@@ -601,31 +748,11 @@ class FastPathEngine:
             if pending.get("kind") == "voice_function" and self._voice is not None:
                 options = list(pending["slots"].function_options)
                 chosen = self._select_voice_function(text, options)
-                if chosen is None:
-                    pending["expires"] = now + int(
-                        settings.get("session_entity_ttl_seconds", 120)
-                    )
-                    return self._finish(
-                        RouteResult(status="clarify", reply=pending["reply"]),
-                        started,
-                    )
+                # 选中原子 pop 防重复执行；非选择消息放行按新指令处理不续期
                 self._pending.pop(key, None)
-                voice_result = self._voice.build_with_function(
-                    pending["slots"], chosen, states=states
-                )
-                if voice_result is None:
-                    return None  # 无法判定/无标准服务，落慢路径
-                return self._finish(
-                    await self._handle_voice(
-                        member, voice_result, states, settings, key
-                    ),
-                    started,
-                )
-            selected = self._select_candidate(text, pending["candidates"])
-            if selected is not None:
-                if pending.get("kind") == "voice" and self._voice is not None:
-                    voice_result = self._voice.build_for_target(
-                        pending["slots"], selected, states=states
+                if chosen is not None:
+                    voice_result = self._voice.build_with_function(
+                        pending["slots"], chosen, states=states
                     )
                     if voice_result is None:
                         return None
@@ -635,17 +762,68 @@ class FastPathEngine:
                         ),
                         started,
                     )
-                result = await self._control(
-                    member,
-                    pending["intent"],
-                    states,
-                    resolver,
-                    view_patterns,
-                    settings,
-                    key,
-                    preselected=[selected],
-                )
-                return self._finish(result, started)
+            else:
+                selected = self._select_candidate(text, pending["candidates"])
+                # 无论选中与否都 pop：新完整指令取代旧 pending，不留残留
+                self._pending.pop(key, None)
+                if selected is not None:
+                    if pending.get("kind") == "voice" and self._voice is not None:
+                        voice_result = self._voice.build_for_target(
+                            pending["slots"], selected, states=states
+                        )
+                        handled = None
+                        if voice_result is not None:
+                            handled = await self._handle_voice(
+                                member, voice_result, states, settings, key)
+                        if handled is not None:
+                            return self._finish(handled, started)
+                        # voice 构建失败：用原指令文法 + 已选实体兜底
+                        original = getattr(pending["slots"], "original", "")
+                        intent = parse_intent(original) if original else None
+                        if intent is None:
+                            return None
+                        result = await self._control(
+                            member, intent, states, resolver,
+                            view_patterns, settings, key,
+                            preselected=[selected])
+                        return self._finish(result, started)
+                    result = await self._control(
+                        member,
+                        pending["intent"],
+                        states,
+                        resolver,
+                        view_patterns,
+                        settings,
+                        key,
+                        preselected=[selected],
+                    )
+                    return self._finish(result, started)
+
+        # 已确认候选规则：enabled/拦截/pending 之后、限流之内，member 作用域
+        self._ensure_learning()
+        if self._candidate_store is not None and not text.strip().startswith("/"):
+            for rule in self._candidate_store.confirmed_rules(member.id):
+                if rule.get("phrase") == text.strip():
+                    if not self._allow_rate(
+                            member.id,
+                            int(settings.get("member_rate_limit_per_minute", 30))):
+                        return self._finish(RouteResult(
+                            status="denied", reply="操作太频繁了，请稍后再试。"),
+                            started)
+                    guard = await self._guard.check(
+                        rule.get("actions") or [], member=member,
+                        source="chat_fast_path_candidate")
+                    if not guard.passed:
+                        self._fallback_reasons["candidate_guard_denied"] += 1
+                        return None
+                    intent = ParsedIntent(kind="control", original=text)
+                    if guard.requires_confirm:
+                        return self._finish(
+                            await self._proposal(member, intent, guard), started)
+                    result = await self._execute(
+                        member, intent, guard.actions, key)
+                    result.confidence = 0.9
+                    return self._finish(result, started)
 
         normalized = normalize(text)
         if normalized in SESSION_REFS:
@@ -678,7 +856,7 @@ class FastPathEngine:
         rule = match_scene(self._rules, text, exact=True)
         if rule is not None:
             result = await self._scene(
-                member, rule, states, resolver, view_patterns, settings
+                member, rule, states, resolver, view_patterns, settings, key
             )
             return self._finish(result, started)
 
@@ -714,7 +892,8 @@ class FastPathEngine:
         # 整句落慢路径；能处理的（X分钟后/X点/时段）先走定时层，
         # 定时解析失败也不退回立即执行层，避免「半小时后关空调」被立即关机。
         time_markers = (
-            [] if text.strip().startswith("/") else detect_time_markers(text, self._lexicon_words("time_words"))
+            [] if text.strip().startswith("/") else detect_time_markers(
+                self._strip_entity_names(text), self._lexicon_words("time_words"))
         )
         if any(not marker.schedulable for marker in time_markers):
             self._counters["intercepted_time"] += 1
@@ -723,7 +902,7 @@ class FastPathEngine:
                 "fast_path.intercepted",
                 kind="time",
                 marker=",".join(marker.marker for marker in time_markers),
-                text=text[:80],
+                text_len=len(text),
             )
             return None
 
@@ -733,8 +912,7 @@ class FastPathEngine:
                 "fast_path.schedule_hit",
                 kind=spec.kind,
                 summary=spec.summary,
-                action_text=spec.action_text,
-                text=text[:80],
+                text_len=len(text),
             )
             result = await self._handle_schedule(
                 member, spec, states, resolver, view_patterns, settings, key,
@@ -743,6 +921,9 @@ class FastPathEngine:
             if result is not None:
                 return self._finish(result, started)
             self._counters["schedule_unresolved"] += 1
+            # parse_schedule 命中但解析失败：永不退回立即执行
+            self._fallback_reasons["schedule_unresolved"] += 1
+            return None
         if time_markers:
             # 带时间限定但定时层没接住：落慢路径，绝不立即执行
             self._counters["intercepted_time"] += 1
@@ -751,7 +932,7 @@ class FastPathEngine:
                 "fast_path.intercepted",
                 kind="time_unresolved",
                 marker=",".join(marker.marker for marker in time_markers),
-                text=text[:80],
+                text_len=len(text),
             )
             return None
 
@@ -800,12 +981,11 @@ class FastPathEngine:
                 self._counters["voice_error"] += 1
                 voice_result = None
             if voice_result is not None:
-                return self._finish(
-                    await self._handle_voice(
-                        member, voice_result, states, settings, key
-                    ),
-                    started,
-                )
+                handled = await self._handle_voice(
+                    member, voice_result, states, settings, key)
+                if handled is not None:
+                    return self._finish(handled, started)
+                # voice reject：继续文法路径，文法也接不住才落慢路径
             self._counters["voice_none"] += 1
 
         intent = parse_intent(text)
@@ -813,7 +993,7 @@ class FastPathEngine:
             rule = match_scene(self._rules, text, exact=False)
             if rule is not None:
                 result = await self._scene(
-                    member, rule, states, resolver, view_patterns, settings
+                    member, rule, states, resolver, view_patterns, settings, key
                 )
                 return self._finish(result, started)
             # 情感类主观感受兜底：无匹配场景时按情感词映射设备动作；
@@ -848,7 +1028,7 @@ class FastPathEngine:
                 self._fallback_reasons["scene_not_found"] += 1
                 return None
             return self._finish(
-                await self._scene(member, rule, states, resolver, view_patterns, settings),
+                await self._scene(member, rule, states, resolver, view_patterns, settings, key),
                 started,
             )
 
@@ -864,310 +1044,111 @@ class FastPathEngine:
         return self._finish(result, started) if result is not None else None
 
     async def test(self, text: str, member) -> dict[str, Any]:
-        if not text.strip().startswith("/"):
+        """预览与 route 同源 dry-run：真实分流，副作用全部 stub 并恢复状态。
+
+        adapter.call_service / 提案创建 / 定时落库 / 审计都替换为记录桩，
+        pending/context/counters 等可变状态快照后恢复，预览可信且无副作用。
+        """
+        import copy as _copy
+
+        saved = {
+            "pending": dict(self._pending), "last": dict(self._last),
+            "last_voice": dict(self._last_voice),
+            "last_executed": dict(self._last_executed),
+            "rate": {k: deque(v) for k, v in self._rate.items()},
+            "counters": Counter(self._counters),
+            "fallback": Counter(self._fallback_reasons),
+            "usage": Counter(self._usage),
+            "context": dict(self._context._items),
+        }
+        calls: list[dict[str, Any]] = []
+
+        async def fake_call(domain, service, payload):
+            calls.append({"domain": domain, "service": service,
+                          "payload": dict(payload or {})})
+            return {"dry_run": True}
+
+        async def fake_create(**kwargs):
+            return ({"id": 0, "status": "pending",
+                     "risk_level": kwargs.get("risk_level", "low"),
+                     "actions": kwargs.get("actions") or []}, "created")
+
+        async def fake_persist(*args, **kwargs):
+            return 0
+
+        async def fake_audit(*args, **kwargs):
+            return None
+
+        adapter = self._adapter
+        had_call = "call_service" in vars(adapter)
+        orig_call = vars(adapter).get("call_service")
+        orig_create = self._proposals.create if self._proposals else None
+        orig_persist = self._persist_scheduled_task
+        orig_audit = self._audit
+        try:
+            adapter.call_service = fake_call
+            if self._proposals is not None:
+                self._proposals.create = fake_create
+            self._persist_scheduled_task = fake_persist
+            self._audit = fake_audit
+            result = await self.route(member, text, session_id=None)
+        finally:
+            if had_call:
+                adapter.call_service = orig_call
+            else:
+                vars(adapter).pop("call_service", None)
+            if self._proposals is not None and orig_create is not None:
+                self._proposals.create = orig_create
+            self._persist_scheduled_task = orig_persist
+            self._audit = orig_audit
+            self._pending = saved["pending"]
+            self._last = saved["last"]
+            self._last_voice = saved["last_voice"]
+            self._last_executed = saved["last_executed"]
+            self._rate = saved["rate"]
+            self._counters = saved["counters"]
+            self._fallback_reasons = saved["fallback"]
+            self._usage = saved["usage"]
+            self._context._items = saved["context"]
+        if result is None:
             blocked = detect_negation(text, self._lexicon_words("negation_words"))
             markers = detect_time_markers(text, self._lexicon_words("time_words"))
-            if blocked is not None or any(
-                not marker.schedulable for marker in markers
-            ):
-                kind = blocked.kind if blocked else "time"
-                marker = (
-                    blocked.marker
-                    if blocked
-                    else ",".join(item.marker for item in markers)
-                )
-                return {
-                    "text": text,
-                    "route": "slow_path",
-                    "intercept": {"kind": kind, "marker": marker},
-                    "scene_rule": None,
+            intercept = None
+            if blocked is not None:
+                intercept = {"kind": blocked.kind, "marker": blocked.marker}
+            elif markers:
+                intercept = {"kind": "time",
+                             "marker": ",".join(m.marker for m in markers)}
+            return {"text": text, "route": "slow_path", "status": None,
+                    "reply": None, "actions": [], "calls": calls,
+                    "intercept": intercept, "scene_rule": None,
                     "voice": None,
-                    "intent": None,
-                }
-            if markers:
-                # 组合句含时间分句：整句落慢路径，预览不报定时命中
-                clauses = split_clauses(text)
-                if len(clauses) >= 2 and not (
-                    len(clauses) == 2
-                    and self._is_pure_time_clause(clauses[0])
-                ):
-                    return {
-                        "text": text,
-                        "route": "slow_path",
-                        "intercept": {"kind": "composite_time", "marker": ",".join(
-                            item.marker for item in markers
-                        )},
-                        "scene_rule": None,
-                        "voice": None,
-                        "intent": None,
-                    }
-                spec = parse_schedule(text)
-                return {
-                    "text": text,
-                    "route": "fast_path" if spec is not None else "slow_path",
-                    "intercept": {
-                        "kind": "time",
-                        "marker": ",".join(item.marker for item in markers),
-                    },
-                    "schedule": (
-                        {
-                            "kind": spec.kind,
-                            "summary": spec.summary,
-                            "action_text": spec.action_text,
-                        }
-                        if spec is not None
-                        else None
-                    ),
-                    "scene_rule": None,
-                    "voice": None,
-                    "intent": None,
-                }
-        states = await self._states()
-        resolver = EntityResolver(self._aliases, getattr(self._adapter, "registry", None))
-        view_patterns = await self._view_patterns(member)
-        settings = self._settings()
-        # 聚合查询 / 组合指令预览：与 route 同一规划层，只规划不执行
-        if len(split_clauses(text)) < 2:
-            aggregate = detect_aggregate(text)
-            if aggregate is not None:
-                if aggregate.kind == "presence":
-                    reply = await self._presence_reply(
-                        aggregate, states, view_patterns, member
-                    )
-                else:
-                    reply = self._aggregate_domain_reply(
-                        aggregate, states, resolver, view_patterns, member
-                    )
-                return {
-                    "text": text,
-                    "route": "fast_path" if reply is not None else "slow_path",
-                    "aggregate": {
-                        "kind": aggregate.kind,
-                        "domain": aggregate.domain,
-                        "reply": reply,
-                    },
-                    "scene_rule": None,
-                    "voice": None,
-                    "intent": None,
-                }
-        else:
-            key = (member.id, 0)
-            outcomes = [
-                await self._plan_clause(
-                    clause, member, states, resolver, view_patterns, settings, key
-                )
-                for clause in split_clauses(text)
-            ]
-            plans = [o.plan for o in outcomes if o.plan is not None]
-            failures = [
-                o for o in outcomes if o.plan is None and o.failure != "inert"
-            ]
-            if len(plans) >= 2 and not failures:
-                actions = [action for plan in plans for action in plan.actions]
-                payload: dict[str, Any] = {
-                    "text": text,
-                    "route": "fast_path",
-                    "composite": [
-                        {
-                            "clause": plan.clause,
-                            "kind": plan.kind,
-                            "summary": plan.summary,
-                            "is_query": plan.is_query,
-                        }
-                        for plan in plans
-                    ],
-                    "actions": actions,
-                    "scene_rule": None,
-                    "voice": None,
-                    "intent": None,
-                }
-                if actions:
-                    guard = await self._guard.check(
-                        actions, member=member, source="chat_fast_path"
-                    )
-                    payload["guard"] = {
-                        "passed": guard.passed,
-                        "requires_confirm": guard.requires_confirm,
-                        "risk_level": guard.risk_level,
-                        "reasons": guard.reasons,
-                    }
-                return payload
-            if plans and failures and not (
-                len(plans) == 1
-                and all(f.failure == "pure_time" for f in failures)
-            ):
-                return {
-                    "text": text,
-                    "route": "slow_path",
-                    "composite_fallback": failures[0].failure,
-                    "scene_rule": None,
-                    "voice": None,
-                    "intent": None,
-                }
-        voice_preview: dict[str, Any] | None = None
-        if self._voice is not None and settings.get("voice_enabled", True):
-            try:
-                voice_preview = self._voice.preview(
-                    text,
-                    states=states,
-                    resolver=resolver,
-                    member=member,
-                    view_patterns=view_patterns,
-                    settings=settings,
-                )
-            except Exception:  # noqa: BLE001 - 预览失败不影响旧路径预览
-                logger.exception("fast_path.voice_preview_failed")
-        if (
-            voice_preview is not None
-            and voice_preview.get("route") == "fast_path"
-            and voice_preview.get("actions")
-        ):
-            guard = await self._guard.check(
-                voice_preview["actions"], member=member, source="chat_fast_path"
-            )
-            voice_preview["guard"] = {
-                "passed": guard.passed,
-                "requires_confirm": guard.requires_confirm,
-                "risk_level": guard.risk_level,
-                "reasons": guard.reasons,
-            }
+                    "intent": ({"kind": i.kind, "domain": i.domain,
+                                "action": getattr(i, "action", None),
+                                "target": getattr(i, "target", None),
+                                "explicit_all": getattr(i, "explicit_all", False)}
+                               if (i := parse_intent(text)) is not None else None),
+                    "candidates": []}
         intent = parse_intent(text)
-        rule = match_scene(self._rules, text, exact=True) or match_scene(
-            self._rules, text, exact=False
-        )
-        payload: dict[str, Any] = {
-            "text": text,
-            "scene_rule": {"id": rule.id, "name": rule.name} if rule else None,
-            "voice": voice_preview,
-        }
-        voice_hit = (
-            voice_preview is not None and voice_preview.get("route") == "fast_path"
-        )
-        if intent is None:
-            payload["intent"] = None
-            emotional: dict[str, Any] | None = None
-            feeling = match_emotional(text, self._lexicon_words("feeling_words"))
-            if feeling is not None:
-                actions = build_emotional_actions(
-                    feeling, states, resolver, view_patterns
-                )
-                guard = await self._guard.check(
-                    actions, member=member, source="chat_fast_path"
-                )
-                emotional = emotional_hint(feeling, actions, states)
-                emotional["guard"] = {
-                    "passed": guard.passed,
-                    "requires_confirm": guard.requires_confirm,
-                    "risk_level": guard.risk_level,
-                    "reasons": guard.reasons,
-                }
-            payload["emotional"] = emotional
-            payload["route"] = (
-                "fast_path"
-                if rule is not None or voice_hit or (emotional and emotional["targets"])
-                else "slow_path"
-            )
-            return payload
-        payload["intent"] = {
-            "kind": intent.kind,
-            "op": intent.op,
-            "domain": intent.domain,
-            "service": intent.service,
-            "target": intent.target,
-            "data": intent.data,
-            "query": intent.query,
-            "explicit_all": intent.explicit_all,
-        }
-        if intent.kind == "query":
-            if intent.query in ("temperature", "humidity"):
-                candidates = self._metric_candidates(intent, states)
-                payload["resolution"] = {
-                    "status": "ok" if candidates else "none",
-                    "entities": [
-                        {
-                            "entity_id": entity_id,
-                            "name": self._friendly(entity_id, states),
-                            "area_id": area_id,
-                            "domain": entity_id.split(".", 1)[0],
-                        }
-                        for entity_id, _, area_id in candidates[:10]
-                    ],
-                    "reason": None if candidates else "no_metric",
-                }
-                payload["route"] = (
-                    "fast_path" if candidates or voice_hit else "slow_path"
-                )
-                return payload
-            query_resolution = resolver.resolve(
-                intent.target,
-                intent.domain,
-                states,
-                explicit_all=intent.explicit_all,
-                member=member,
-                view_patterns=view_patterns,
-                want_control=False,
-            )
-            payload["resolution"] = {
-                "status": query_resolution.status,
-                "entities": [
-                    {
-                        "entity_id": ref.entity_id,
-                        "name": ref.name,
-                        "area_id": ref.area_id,
-                        "domain": ref.domain,
-                    }
-                    for ref in query_resolution.entities
-                ],
-                "reason": query_resolution.reason,
-            }
-            payload["route"] = (
-                "fast_path"
-                if query_resolution.status in ("ok", "ambiguous") or voice_hit
-                else "slow_path"
-            )
-            return payload
-        if intent.kind != "control":
-            payload["route"] = "fast_path"
-            payload["resolution"] = None
-            return payload
-        resolution = resolver.resolve(
-            intent.target,
-            intent.domain,
-            states,
-            explicit_all=intent.explicit_all,
-            member=member,
-            view_patterns=view_patterns,
-            want_control=True,
-        )
-        payload["resolution"] = {
-            "status": resolution.status,
-            "entities": [
-                {
-                    "entity_id": ref.entity_id,
-                    "name": ref.name,
-                    "area_id": ref.area_id,
-                    "domain": ref.domain,
-                }
-                for ref in resolution.entities
-            ],
-            "reason": resolution.reason,
-        }
-        actions = self._build_actions(intent, resolution.entities)
-        payload["actions"] = actions
-        if actions:
-            guard = await self._guard.check(
-                actions, member=member, source="chat_fast_path"
-            )
-            payload["guard"] = {
-                "passed": guard.passed,
-                "requires_confirm": guard.requires_confirm,
-                "risk_level": guard.risk_level,
-                "reasons": guard.reasons,
-            }
-        payload["route"] = (
-            "fast_path" if resolution.status == "ok" or voice_hit else "slow_path"
-        )
-        return payload
+        intent_out = None
+        if intent is not None:
+            intent_out = {"kind": intent.kind, "domain": intent.domain,
+                          "action": getattr(intent, "action", None),
+                          "target": getattr(intent, "target", None),
+                          "explicit_all": getattr(intent, "explicit_all", False)}
+        elif result.actions:
+            first = result.actions[0]
+            intent_out = {"kind": "control", "domain": first.get("domain"),
+                          "action": first.get("service"),
+                          "target": first.get("entity_id"),
+                          "explicit_all": False}
+        return {"text": text, "route": "fast_path", "status": result.status,
+                "reply": result.reply, "actions": result.actions,
+                "calls": calls, "intercept": None, "scene_rule": None,
+                "voice": None, "intent": intent_out,
+                "candidates": result.candidates,
+                "proposal": result.proposal,
+                "confidence": result.confidence}
 
     # ---------- 聚合查询 ----------
 
@@ -1233,7 +1214,13 @@ class FastPathEngine:
             view_patterns=view_patterns, want_control=False,
         )
         check = self._state_is_on if query.state_on else self._state_is_off
-        matched = [ref for ref in refs if check(query.domain, states.get(ref.entity_id))]
+        max_age = int(self._settings().get("state_max_age_seconds", 60))
+        unknown = [ref for ref in refs
+                   if str((states.get(ref.entity_id) or {}).get("state") or "")
+                   .lower() in ("unknown", "unavailable", "")
+                   or not self._fresh(states.get(ref.entity_id) or {}, max_age)]
+        known = [ref for ref in refs if ref not in unknown]
+        matched = [ref for ref in known if check(query.domain, states.get(ref.entity_id))]
         if query.domain == "climate":
             label = "在运行" if query.state_on else "关着"
         elif query.domain == "lock":
@@ -1241,7 +1228,10 @@ class FastPathEngine:
         else:
             label = "开着" if query.state_on else "关着"
         if not matched:
-            return f"没有{query.word}{label}。"
+            if unknown and not known:
+                return f"{query.word}状态未知（{len(unknown)} 个设备无最新状态），无法确认。"
+            suffix = f"（另有 {len(unknown)} 个状态未知）" if unknown else ""
+            return f"没有{query.word}{label}{suffix}。"
         groups: dict[str, list[str]] = {}
         for ref in matched:
             area_label = (
@@ -1255,7 +1245,8 @@ class FastPathEngine:
         detail = "；".join(
             f"{area}：{'、'.join(names)}" for area, names in groups.items()
         )
-        return f"{label}的{query.word}共 {len(matched)} {unit}：{detail}。"
+        suffix = f"；另有 {len(unknown)} 个状态未知" if unknown else ""
+        return f"{label}的{query.word}共 {len(matched)} {unit}：{detail}{suffix}。"
 
     def _presence_map(self) -> dict[str, Any]:
         try:
@@ -1397,7 +1388,10 @@ class FastPathEngine:
         不跨房间猜（多房间有人时也不退回上下文，避免猜错房间）。
         """
         terminal = str(settings.get("voice_terminal_area_id") or "").strip()
-        if terminal:
+        channel = getattr(self, "_route_channel", "") or ""
+        # 终端房间仅对终端来源（web/飞书等远程渠道不用终端所在房间）
+        if terminal and channel not in ("web", "feishu") and \
+                not channel.startswith("feishu"):
             area_id, area_name = self._resolve_area_value(terminal)
             return area_id, area_name, "terminal"
 
@@ -1423,6 +1417,15 @@ class FastPathEngine:
         if len(occupied) > 1:
             return None
         if len(occupied) == 1:
+            # occupancy 与成员绑定：presence_map 显示本人不在家时不推断，降澄清
+            presence_map = self._presence_map()
+            if presence_map:
+                member_entities = [eid for eid, mid in presence_map.items()
+                                   if str(mid) == str(member.id)]
+                if member_entities and not any(
+                        str((states.get(eid) or {}).get("state") or "").lower()
+                        in ("home", "on") for eid in member_entities):
+                    return None
             area_id, area_name = next(iter(occupied.items()))
             return area_id, area_name, "occupancy"
 
@@ -1580,7 +1583,7 @@ class FastPathEngine:
             logger.info(
                 "fast_path.composite_fallback",
                 reason=reason,
-                text=text[:80],
+                text_len=len(text),
             )
             return "slow"
         if len(plans) < 2:
@@ -1602,14 +1605,17 @@ class FastPathEngine:
         并标注分句原文与意图类型。控制+查询混合时查询只读、结果分开汇总。
         """
         actions: list[dict[str, Any]] = []
-        seen_actions: set[str] = set()
+        prev_signatures: set[str] = set()
         for plan in plans:
+            # 去重只跨相邻分句：关→开→关 的第二个关不能被吞
+            current: set[str] = set()
             for action in plan.actions:
                 signature = json.dumps(action, sort_keys=True, ensure_ascii=False)
-                if signature in seen_actions:
+                if signature in prev_signatures or signature in current:
                     continue
-                seen_actions.add(signature)
+                current.add(signature)
                 actions.append(dict(action))
+            prev_signatures = current
         entities: list[EntityRef] = []
         seen_entities: set[str] = set()
         for plan in plans:
@@ -2002,14 +2008,13 @@ class FastPathEngine:
             self._fallback_reasons["schedule_no_action"] += 1
             logger.warning(
                 "fast_path.schedule_no_action",
-                text=spec.title[:80],
-                action_text=spec.action_text,
+                text_len=len(spec.title),
             )
             return None
 
         # 定时动作无人工确认：命中即是「定时预约」，先过一遍安全策略，高风险直接不放行预约
         guard = await self._guard.check(
-            actions, member=member, source="scheduled_task"
+            actions, member=member, source="scheduled_task_book"
         )
         if not guard.passed:
             reason = "; ".join(guard.reasons)[:300]
@@ -2039,12 +2044,14 @@ class FastPathEngine:
         if spec.kind == "duration":
             # 时长语义：立即执行动作 + 落一条到时自动关
             intent = ParsedIntent(kind="control", original=spec.title)
+            inverse = self._inverse_actions(guard.actions)
+            reply = (f"已开始，{spec.summary}。" if inverse else
+                     "已开始，但该动作没有安全的自动关闭方式，到时不会自动关闭。")
             executed = await self._execute(
-                member, intent, actions, key, reply=f"已开始，{spec.summary}。"
+                member, intent, guard.actions, key, reply=reply
             )
             if executed.status != "executed":
                 return executed
-            inverse = self._inverse_actions(actions)
             if inverse:
                 await self._persist_scheduled_task(
                     member, spec, inverse, status_note="发起时已立即执行",
@@ -2053,7 +2060,7 @@ class FastPathEngine:
             return executed
 
         task_id = await self._persist_scheduled_task(
-            member, spec, actions, channel=channel, channel_ref=channel_ref,
+            member, spec, guard.actions, channel=channel, channel_ref=channel_ref,
         )
         self._counters["scheduled"] += 1
         return RouteResult(
@@ -2083,9 +2090,8 @@ class FastPathEngine:
                     view_patterns=view_patterns,
                     want_control=True,
                 )
-                entities = self._filter_already_satisfied(
-                    intent, resolution.entities, states, settings=self._settings()
-                ) if resolution.status == "ok" else resolution.entities
+                # 预约时不做 already-satisfied 过滤：到时状态可能已变
+                entities = resolution.entities
                 if resolution.status == "ok" and entities:
                     return self._build_actions(intent, entities)
         if self._voice is not None and self._settings().get("voice_enabled", True):
@@ -2113,10 +2119,11 @@ class FastPathEngine:
         for action in actions:
             service = str(action["service"])
             domain = str(action["domain"])
+            if domain in ("lock", "alarm_control_panel", "camera", "scene",
+                          "script", "automation"):
+                continue
             flipped = (
-                {"turn_on": "turn_off", "open_cover": "close_cover", "unlock": "lock"}.get(
-                    service
-                )
+                {"turn_on": "turn_off", "open_cover": "close_cover"}.get(service)
             )
             if flipped:
                 inverse.append(
@@ -2124,7 +2131,7 @@ class FastPathEngine:
                         "domain": domain,
                         "service": flipped,
                         "entity_id": action.get("entity_id"),
-                        "data": dict(action.get("data") or {}),
+                        "data": {},
                     }
                 )
         return inverse
@@ -2374,6 +2381,8 @@ class FastPathEngine:
 
         executable = self._filter_already_satisfied(intent, entities, states, settings)
         if not executable:
+            self._remember_context(
+                key, self._build_actions(intent, entities), entities)
             names = "、".join(ref.name for ref in entities[:3])
             suffix = "等设备" if len(entities) > 3 else ""
             return RouteResult(
@@ -2460,7 +2469,8 @@ class FastPathEngine:
                     "targets": [item.name for item in result.targets],
                 },
             )
-            return RouteResult(status="rejected", reply=result.reply)
+            self._fallback_reasons["voice_rejected"] += 1
+            return None  # voice reject 允许落慢路径理解完整语义
         if result.status == "query":
             self._counters["voice_query"] += 1
             return RouteResult(status="executed", reply=result.reply)
@@ -2491,9 +2501,14 @@ class FastPathEngine:
             suffix = "等设备" if len(result.targets) > 3 else ""
             # 已达目标状态也要记上下文，否则下一句「关掉它」接不上。
             self._remember_context(key, result.actions, self._voice_refs(result, result.actions))
+            services = {a.get("service") for a in result.actions}
+            state_word = ("关着的" if services == {"turn_off"}
+                          else "开着的" if services == {"turn_on"}
+                          else "这个状态")
             return RouteResult(
-                status="executed", reply=f"{names}{suffix}本来就是这个状态。"
-            )
+                status="executed",
+                reply=f"{names}{suffix}本来就是{state_word}。")
+
 
         guard = await self._guard.check(
             result.actions, member=member, source="chat_fast_path"
@@ -2517,13 +2532,18 @@ class FastPathEngine:
             return await self._proposal(member, intent, guard)
 
         entities = self._voice_refs(result, guard.actions)
+        reply = result.reply
+        if result.group and len(guard.actions) > 1:
+            unit = "盏灯" if all(a.get("domain") == "light"
+                                 for a in guard.actions) else "个设备"
+            reply = f"{reply.rstrip('。')}，共 {len(guard.actions)} {unit}。"
         executed = await self._execute(
             member,
             intent,
             guard.actions,
             key,
             entities,
-            reply=result.reply,
+            reply=reply,
         )
         if executed.status == "executed":
             self._counters["voice_hit"] += 1
@@ -2677,6 +2697,7 @@ class FastPathEngine:
         results: list[dict[str, Any]] = []
         succeeded = 0
         failure = ""
+        self._route_side_effect = True
 
         # 相邻的同一服务、同一参数动作合并成一次 HA 调用，减少往返；
         # 只合并相邻项，保住组合指令的分句执行顺序（关→开→关不被重排）。
@@ -2747,9 +2768,19 @@ class FastPathEngine:
         )
         if succeeded < len(actions):
             self._counters["error"] += 1
+            ok_names = [str(r["args"].get("entity_id") or "") for r in results
+                        if r["result"].get("ok")]
+            bad_names = [str(r["args"].get("entity_id") or "") for r in results
+                         if not r["result"].get("ok")]
+            parts = []
+            if ok_names:
+                parts.append("已成功：" + "、".join(ok_names))
+            if bad_names:
+                parts.append("未成功：" + "、".join(bad_names))
             return RouteResult(
-                status="error",
-                reply=f"操作没有全部成功：{failure or '设备未响应'}。请检查设备连接后重试。",
+                status="error", side_effect=succeeded > 0,
+                reply=("操作没有全部成功（" + "；".join(parts) + "）："
+                       f"{failure or '设备未响应'}。请检查设备连接后重试。"),
                 actions=actions,
                 tool_results=results,
             )
@@ -2773,13 +2804,14 @@ class FastPathEngine:
         self._remember(key, intent, entities)
         self._remember_context(key, actions, entities)
         return RouteResult(
-            status="executed",
+            status="executed", side_effect=True,
             reply=reply or self._success_reply(intent, actions, entities),
             actions=actions,
             tool_results=results,
         )
 
     async def _proposal(self, member, intent: ParsedIntent, guard) -> RouteResult:
+        self._route_side_effect = True
         first = guard.actions[0] if guard.actions else {}
         entity_id = str(first.get("entity_id") or intent.domain or "fast_path")
         record, outcome = await self._proposals.create(
@@ -2804,7 +2836,6 @@ class FastPathEngine:
                 reply="相同操作已在待确认中或刚被处理，请到提案页查看。",
                 actions=guard.actions,
             )
-        await self._publish("proposal.created", record)
         return RouteResult(
             status="proposal",
             reply=(
@@ -2866,8 +2897,8 @@ class FastPathEngine:
         for ref in candidates:
             if normalized in (normalize(ref.name), normalize(ref.entity_id)):
                 return ref
-        matched = [ref for ref in candidates if normalized in normalize(ref.name)]
-        return matched[0] if len(matched) == 1 else None
+        # 不认子串：回复「灯」不能猜中某个候选
+        return None
 
     @staticmethod
     def _select_voice_function(text: str, options: list[str]) -> str | None:
@@ -2880,11 +2911,11 @@ class FastPathEngine:
             return options[index] if 0 <= index < len(options) else None
         for name in options:
             label = FUNCTION_LABELS.get(name, name)
-            if label and label in normalized:
+            if label and normalized == normalize(label):
                 return name
         lowered = normalized.lower()
         for name in options:
-            if name.lower() in lowered:
+            if name.lower() == lowered:
                 return name
         return None
 
@@ -3023,6 +3054,7 @@ class FastPathEngine:
         resolver: EntityResolver,
         view_patterns: list[str] | None,
         settings: dict[str, Any],
+        key: tuple[int, int] | None = None,
     ) -> RouteResult:
         if not self._allow_rate(member.id, int(settings["member_rate_limit_per_minute"])):
             self._counters["rate_limited"] += 1
@@ -3075,7 +3107,7 @@ class FastPathEngine:
             member,
             ParsedIntent(kind="control", original=rule.name),
             guard.actions,
-            (member.id, 0),
+            key or (member.id, 0),
         )
         result.rule_id = rule.id
         if result.status == "executed":
@@ -3420,7 +3452,9 @@ class FastPathEngine:
             moment = moment.replace(tzinfo=timezone.utc)
         return moment.astimezone().strftime("%H:%M:%S")
 
-    def _finish(self, result: RouteResult, started: float) -> RouteResult:
+    def _finish(self, result, started: float):
+        if result is None:
+            return None
         result.latency_ms = int((time.perf_counter() - started) * 1000)
         self._latencies.append(result.latency_ms)
         if result.rule_id is not None:
@@ -3434,7 +3468,7 @@ class FastPathEngine:
             async with self._session_factory() as session:
                 add_audit(
                     session,
-                    member_id=member.id,
+                    member_id=getattr(member, "id", None),
                     action=action,
                     target=str(target)[:255],
                     detail=detail,

@@ -22,6 +22,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.grading import THRESHOLD_VERSION
+from app.core.timeutil import dedupe_cutoff_utc, local_to_utc_naive
 from app.agent.scene_card import (
     audit_shadow_plan,
     confirm_scene_card,
@@ -231,7 +232,7 @@ class NightLightService:
                     select(AuditLog.id).where(
                         AuditLog.action == "night_light.shadow_plan",
                         AuditLog.target == target,
-                        AuditLog.created_at >= now - timedelta(minutes=10),
+                        AuditLog.created_at >= dedupe_cutoff_utc(now, timedelta(minutes=10)),
                     ).limit(1))
                 if recent is not None:
                     return {**card, "mode": "shadow", "executed": False,
@@ -248,7 +249,7 @@ class NightLightService:
                 select(AuditLog.id).where(
                     AuditLog.action == "night_light.triggered",
                     AuditLog.target == target,
-                    AuditLog.created_at >= now - timedelta(minutes=5),
+                    AuditLog.created_at >= dedupe_cutoff_utc(now, timedelta(minutes=5)),
                 ).limit(1))
         if recent is not None:
             return {**card, "mode": "ask", "executed": False,

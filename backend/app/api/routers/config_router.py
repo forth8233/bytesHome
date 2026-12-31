@@ -13,6 +13,7 @@ from app.services.config_service import (
     DEFAULT_GLOBAL,
     DEFAULT_LLM,
     DEFAULT_RAG_AUTO_ACCUMULATION,
+    validate_global,
 )
 
 router = APIRouter(prefix="/api/config", tags=["config"])
@@ -167,10 +168,19 @@ async def update_global_config(
         # D4：本期单户，不做多租户
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             "本期单户部署，不支持多租户（D4）")
-    current = config.global_settings()
-    current.update(payload)
-    await config.set("global", current)
-    return current
+    errors = validate_global(payload)
+    if errors:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            "; ".join(errors[:5]))
+    from app.services.config_service import deep_merge
+
+    current = deep_merge(config.global_settings(), payload)
+    try:
+        await config.set("global", current)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            str(exc)) from exc
+    return config.global_settings()
 
 
 @router.get("/llm")

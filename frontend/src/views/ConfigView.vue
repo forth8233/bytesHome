@@ -55,6 +55,9 @@ const globalForm = reactive({
   voice_default_steps: '{}',
   voice_terminal_floor_id: null,
   voice_terminal_area_id: null,
+  care_shadow_validation: true,
+  care_auto_escalation_enabled: false,
+  care_independent_channel_configured: false,
 })
 
 const fpRules = ref([])
@@ -118,6 +121,9 @@ const LEXICON_LABELS = {
   little: '一点',
   unit: '单位',
   deviceType: '设备类型',
+  negation: '否定与撤销',
+  time: '时间限定',
+  feeling: '感受词',
 }
 
 const voiceLexicons = ref([])
@@ -150,6 +156,7 @@ const voiceEntryForm = reactive({
 })
 const voiceProfileModal = ref(false)
 const voiceProfileForm = reactive({
+  editing: false,
   entity_id: '',
   device_type: '',
   functionsText: '{}',
@@ -220,23 +227,29 @@ const accumulationForm = reactive({
   confirm_member_id: null,
 })
 
+// 与后端 capabilities.DEVICE_TYPE_LABELS 对齐
 const VOICE_DEVICE_TYPES = {
   light: '灯光',
   AC: '空调',
-  heating: '地暖',
+  floorHeating: '地暖',
   freshAir: '新风',
   coverCurtain: '窗帘',
-  window: '窗户',
-  media: '多媒体',
+  coverWindow: '窗户',
+  speaker: '音箱',
+  fan: '风扇',
   tv: '电视',
   humidifier: '加湿器',
   dehumidifier: '除湿机',
   airPurifier: '空气净化器',
   lock: '智能锁',
-  switch: '开关模块',
+  switch: '开关',
   vacuum: '扫地机器人',
-  envSensor: '环境传感',
-  secuSensor: '安防传感',
+  categoryCleaning: '清洁类',
+  categoryCooking: '厨电类',
+  categoryFurniture: '家私类',
+  categoryBedding: '寝具类',
+  environmentSensor: '环境传感',
+  securitySensor: '安防传感',
   fireSensor: '消防传感',
 }
 
@@ -401,6 +414,9 @@ async function loadGlobal() {
     voice_default_steps: JSON.stringify(fastPath.voice_default_steps || {}, null, 2),
     voice_terminal_floor_id: fastPath.voice_terminal_floor_id || null,
     voice_terminal_area_id: fastPath.voice_terminal_area_id || null,
+    care_shadow_validation: Boolean(data.care?.shadow_validation ?? true),
+    care_auto_escalation_enabled: Boolean(data.care?.auto_escalation_enabled),
+    care_independent_channel_configured: Boolean(data.care?.independent_channel_configured),
   })
 }
 
@@ -510,7 +526,7 @@ async function saveVoiceGroup() {
     device_type: voiceGroupForm.device_type,
     floor_id: voiceGroupForm.floor_id || '',
     area_id: voiceGroupForm.area_id || '',
-    entity_ids: voiceGroupForm.entity_ids || [],
+    entity_ids: [...(voiceGroupForm.entity_ids || [])],
     enabled: voiceGroupForm.enabled,
   }
   try {
@@ -588,7 +604,7 @@ function openVoiceEntry(row = null) {
   const aliases =
     row?.aliases && row.aliases.length ? row.aliases : row?.alias ? [row.alias] : []
   Object.assign(voiceEntryForm, {
-    id: row?.id || null,
+    id: row?.id || row?.entry_ids?.[0] || null,
     entryIds: row?.entry_ids || [],
     lexicon: row?.lexicon || 'value',
     entryType: row?.entry_type ?? 2,
@@ -720,9 +736,9 @@ async function importVoice({ file, onFinish, onError }) {
     })
     voiceImportResult.value = data
     if (data.imported) {
-      message.success(`已导入 ${data.imported} 条词条`)
+      message.success(`已导入 ${data.entries ?? 0} 条词条`)
     } else {
-      message.warning(data.message || '文件已导入过，未产生变更')
+      message.warning(data.error || data.message || '文件已导入过，未产生变更')
     }
     voicePage.value = 1
     await loadVoice()
@@ -747,6 +763,7 @@ async function reloadVoice() {
 
 function openVoiceProfile(row = null) {
   Object.assign(voiceProfileForm, {
+    editing: Boolean(row),
     entity_id: row?.entity_id || '',
     device_type: row?.device_type || '',
     functionsText: JSON.stringify(row?.functions || {}, null, 2),
@@ -1542,6 +1559,11 @@ async function saveGlobal() {
       debounce_seconds: parseJsonObject(globalForm.debounce_seconds, '去抖设置'),
       storm_limit: parseJsonObject(globalForm.storm_limit, '风暴限制'),
       retention: parseJsonObject(globalForm.retention, '数据保留策略'),
+      care: {
+        shadow_validation: globalForm.care_shadow_validation,
+        auto_escalation_enabled: globalForm.care_auto_escalation_enabled,
+        independent_channel_configured: globalForm.care_independent_channel_configured,
+      },
       fast_path: {
         enabled: globalForm.fast_path_enabled,
         state_max_age_seconds: Number(globalForm.fast_path_state_max_age_seconds),
@@ -2792,6 +2814,18 @@ onMounted(loadAll)
                 <n-input-number v-model:value="globalForm.llm_rate_limit_per_minute" :min="1" />
               </n-form-item>
             </div>
+            <h4 class="section-title">看护</h4>
+            <div class="form-grid">
+              <n-form-item label="影子验证（只记录不升级）">
+                <n-switch v-model:value="globalForm.care_shadow_validation" />
+              </n-form-item>
+              <n-form-item label="自动升级">
+                <n-switch v-model:value="globalForm.care_auto_escalation_enabled" />
+              </n-form-item>
+              <n-form-item label="独立通知通道已配置">
+                <n-switch v-model:value="globalForm.care_independent_channel_configured" />
+              </n-form-item>
+            </div>
             <h4 class="section-title">快路径</h4>
             <n-form-item label="启用快路径">
               <n-switch v-model:value="globalForm.fast_path_enabled" />
@@ -3894,7 +3928,7 @@ onMounted(loadAll)
         <n-form-item label="实体 ID">
           <n-input
             v-model:value="voiceProfileForm.entity_id"
-            :disabled="Boolean(voiceProfileForm.entity_id)"
+            :disabled="voiceProfileForm.editing"
             placeholder="light.living_room"
           />
         </n-form-item>

@@ -5,7 +5,7 @@ import json
 import logging
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
 from app.db.models import Member, ScheduledRun, ScheduledTask
 from app.services.audit import add_audit
@@ -14,6 +14,9 @@ log = logging.getLogger(__name__)
 
 # 高频轮询间隔不宜过大：需在该粒度内触发到点的定时
 POLL_INTERVAL_SECONDS = 5
+# 过期宽限：相对定时 10 分钟、绝对/模糊 30 分钟，超限丢弃不补发
+GRACE_SECONDS = {"relative": 600, "duration": 600,
+                 "absolute": 1800, "fuzzy": 1800}
 
 
 class ScheduleRunner:
@@ -36,6 +39,7 @@ class ScheduleRunner:
         self._adapter = adapter
         self._guard = guard
         self.notifier = channel_notifier
+        self.context_sink = None
         self._poll_interval = poll_interval
         self._next_check_at: float | None = None
 
@@ -72,6 +76,31 @@ class ScheduleRunner:
                 log.exception("scheduler.fire_failed: task_id=%s", task.id)
 
     async def _fire(self, task: ScheduledTask) -> None:
+        # CAS 抢占：pending -> firing，只有一个执行者能拿到
+        async with self._session_factory() as session:
+            claimed = await session.execute(
+                update(ScheduledTask)
+                .where(ScheduledTask.id == task.id,
+                       ScheduledTask.status == "pending")
+                .values(status="firing"))
+            await session.commit()
+            if not claimed.rowcount:
+                return
+        task.status = "firing"
+        # 过期宽限丢弃不补发（重启/停机后旧定时不能突然执行）
+        grace = GRACE_SECONDS.get(task.kind, 1800)
+        if task.run_at is not None and \
+                (_utcnow() - task.run_at).total_seconds() > grace:
+            await self._resolve(task, "failed",
+                                "定时已过期过久，已丢弃未执行",
+                                detail={"reason": "expired_grace"})
+            member = None
+            if task.member_id:
+                async with self._session_factory() as session:
+                    member = await session.get(Member, task.member_id)
+            await self._notify_task_done(task, "failed",
+                                         "定时已过期过久，已丢弃未执行", member)
+            return
         actions: list[dict[str, Any]] = json.loads(task.actions_json or "[]")
         if not actions:
             await self._resolve(task, "failed", "任务无可用动作", detail={"reason": "empty actions"})
@@ -80,6 +109,10 @@ class ScheduleRunner:
 
         async with self._session_factory() as session:
             member = await session.get(Member, task.member_id) if task.member_id else None
+            if member is not None and not member.enabled:
+                await self._resolve(task, "failed", "发起人已禁用",
+                                    detail={"reason": "member disabled"})
+                return
             if task.member_id is not None and member is None:
                 await self._resolve(task, "failed", "发起人不存在", detail={"reason": "member missing"})
                 await self._notify_task_done(task, "failed", "发起人不存在", None)
@@ -110,7 +143,12 @@ class ScheduleRunner:
                 )
                 return
 
-            executed, note = await self._execute(session, actions)
+            executed, note = await self._execute(session, guard.actions)
+            if executed and self.context_sink is not None and task.member_id:
+                try:
+                    self.context_sink(task.member_id, 0, guard.actions)
+                except Exception:  # noqa: BLE001
+                    log.exception("scheduler.context_sink_failed")
             if not executed:
                 await self._resolve(
                     task,
@@ -124,7 +162,7 @@ class ScheduleRunner:
                 task,
                 "ok",
                 note or "已执行",
-                detail={"note": note, "actions": actions, "status": "ok"},
+                detail={"note": note, "actions": guard.actions, "status": "ok"},
                 member_id=member.id if member else None,
             )
             await self._notify_task_done(task, "ok", note or "已执行", member)
@@ -224,11 +262,15 @@ class ScheduleRunner:
             )
             session.add(run)
 
-            # task 来自此前会话，已脱离；用 merge 重新关联才能持久化状态变更
-            task = await session.merge(task)
-            task.status = status
-            task.fired_at = fired
-            task.result_text = str(result_text)[:1000]
+            result = await session.execute(
+                update(ScheduledTask)
+                .where(ScheduledTask.id == task.id,
+                       ScheduledTask.status.in_(("pending", "firing")))
+                .values(status=status, fired_at=fired,
+                        result_text=str(result_text)[:1000]))
+            if not result.rowcount:
+                await session.rollback()
+                return
 
             add_audit(
                 session,

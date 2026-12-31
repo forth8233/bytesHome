@@ -54,7 +54,7 @@ DEFAULT_SUPPRESSION: dict[str, Any] = {
 def downgrade_grade(grade: str, steps: int = 1) -> str:
     if grade not in _GRADE_RANK:
         return grade
-    return _RANK_GRADE[min(3, _GRADE_RANK[grade] + steps)]
+    return _RANK_GRADE[max(0, min(2, _GRADE_RANK[grade] + steps))]
 
 
 def is_safety(candidate: dict[str, Any]) -> bool:

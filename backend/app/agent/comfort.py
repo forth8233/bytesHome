@@ -16,6 +16,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.agent.emergency import active_emergencies, emergency_block_reason
+from app.core.timeutil import dedupe_cutoff_utc, local_to_utc_naive
 from app.agent.grading import THRESHOLD_VERSION
 from app.agent.grading import normalize_grade
 from app.agent.scene_card import (
@@ -806,6 +807,33 @@ class ComfortService:
                 default=cfg.get("target_temperature"))
         return {**resolved, "attempts": attempts, "rule": "个人>空间>家庭"}
 
+    async def _reject_stats(self, scene_keys, member_id):
+        """逐场景连续拒绝数/最近拒绝时间（提案表，source 含场景键）。"""
+        from app.db.models import Proposal
+
+        stats = {}
+        try:
+            async with self._session_factory() as session:
+                for key in scene_keys:
+                    rows = (await session.scalars(
+                        select(Proposal)
+                        .where(Proposal.dedupe_key.like(f"%{key}%"))
+                        .order_by(Proposal.id.desc()).limit(10))).all()
+                    consecutive = 0
+                    last_rejected = None
+                    for row in rows:
+                        if row.status == "rejected":
+                            consecutive += 1
+                            if last_rejected is None:
+                                last_rejected = row.updated_at
+                        else:
+                            break
+                    stats[key] = {"consecutive_rejects": consecutive,
+                                  "last_rejected_at": last_rejected}
+        except Exception:  # noqa: BLE001 - 统计失败按无拒绝处理并记录
+            logger.exception("comfort.reject_stats_failed")
+        return stats
+
     async def evaluate(self, scene_key: str, now: datetime | None = None,
                        context: dict[str, Any] | None = None) -> dict[str, Any]:
         results = await self.evaluate_all(now, context, scene_keys=[scene_key])
@@ -843,20 +871,26 @@ class ComfortService:
         async with self._session_factory() as session:
             today_count = await daily_reminder_count(
                 session, member_id, now=now)
+        # 仲裁输入真实组装：拒绝历史查提案表，在场查 presence，过期取卡片
+        reject_stats = await self._reject_stats(list(cards), member_id)
+        presence = context.get("presence") or {}
+        occupied = context.get("occupied")
+        if occupied is None and presence:
+            occupied = any(
+                str(v).lower() in ("home", "on", "true")
+                for v in (presence.values() if isinstance(presence, dict)
+                          else []))
         candidates = [{
             "id": key, "scene_key": key, "kind": key,
             "category": card["category"], "member_id": member_id,
             "grade": card["grade"],
             "comfort": card["category"] == "environment",
-            "occupied": context.get("occupied"),
-            "consecutive_rejects": (context.get("consecutive_rejects") or {})
-            .get(key, 0) if isinstance(
-                context.get("consecutive_rejects"), dict)
-            else context.get("consecutive_rejects", 0),
-            "last_rejected_at": (context.get("last_rejected_at") or {})
-            .get(key) if isinstance(context.get("last_rejected_at"), dict)
-            else context.get("last_rejected_at"),
-            "expires_at": context.get("expires_at"),
+            "occupied": occupied,
+            "consecutive_rejects": reject_stats.get(key, {}).get(
+                "consecutive_rejects", 0),
+            "last_rejected_at": reject_stats.get(key, {}).get(
+                "last_rejected_at"),
+            "expires_at": card.get("expires_at") or context.get("expires_at"),
         } for key, card in cards.items()
             if card["triggered"] and card["enabled"]]
         arbitration = arbitrate_candidates(
@@ -894,7 +928,7 @@ class ComfortService:
                         select(AuditLog.id).where(
                             AuditLog.action == f"{key}.shadow_plan",
                             AuditLog.target == target,
-                            AuditLog.created_at >= now - timedelta(minutes=30),
+                            AuditLog.created_at >= dedupe_cutoff_utc(now, timedelta(minutes=30)),
                         ).limit(1))
                     if recent is not None:
                         card["already_recorded"] = True
@@ -920,7 +954,7 @@ class ComfortService:
                     select(AuditLog.id).where(
                         AuditLog.action == f"{key}.triggered",
                         AuditLog.target == target,
-                        AuditLog.created_at >= now - timedelta(minutes=30),
+                        AuditLog.created_at >= dedupe_cutoff_utc(now, timedelta(minutes=30)),
                     ).limit(1))
             if recent is not None:
                 card["mode"] = "ask"

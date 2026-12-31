@@ -118,7 +118,7 @@ function fmtPrice(value) {
   return parsed >= 1 ? parsed.toFixed(2) : parsed.toFixed(4)
 }
 const usage = computed(() => cost.value.data?.usage || null)
-const usageTotal = computed(() => usage.value?.total || null)
+const usageTotal = computed(() => usage.value?.total ?? null)
 const budget = computed(() => cost.value.data?.budget || null)
 const budgetExceeded = computed(() => budget.value?.exceeded === true)
 const budgetPercent = computed(() => {
@@ -127,7 +127,7 @@ const budgetPercent = computed(() => {
   if (used === null || !limit) return null
   return Math.min(100, (used / limit) * 100)
 })
-const fastPath = computed(() => usage.value?.fast_path || null)
+const fastPath = computed(() => usage.value?.fast_path ?? null)
 const fastShare = computed(() =>
   pick(fastPath.value, ['share', 'fast_path_share', 'ratio', 'rate', 'fast_ratio']),
 )

@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.adjustment import SCENES, build_adjustment_plan
 from app.agent.grading import THRESHOLD_VERSION
+from app.core.timeutil import dedupe_cutoff_utc, local_to_utc_naive
 from app.db.models import AuditLog, Space
 
 logger = structlog.get_logger(__name__)
@@ -135,7 +136,7 @@ async def _in_cooldown(
     now: datetime, cooldown_seconds: int,
 ) -> bool:
     target = f"adjustment:{scene_key}:{space_id}"
-    cutoff = now - timedelta(seconds=cooldown_seconds)
+    cutoff = dedupe_cutoff_utc(now, timedelta(seconds=cooldown_seconds))
     row = await session.scalar(
         select(AuditLog.id).where(
             AuditLog.action == "adjustment.triggered",
@@ -155,9 +156,10 @@ async def evaluate_adjustment_triggers(
 ) -> dict[str, Any]:
     """触发评估 + 计划分流。proposal_service 为空时只返回分流结果不落提案。"""
     context = context or {}
-    current = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    # now 为本地 naive（作息墙钟）；审计 created_at 写 UTC naive
+    current = now or datetime.now().replace(tzinfo=None)
     if current.tzinfo is not None:
-        current = current.astimezone(timezone.utc).replace(tzinfo=None)
+        current = current.astimezone().replace(tzinfo=None)
     cooldown = int(context.get("cooldown_seconds", DEFAULT_COOLDOWN_SECONDS))
     member_id = context.get("member_id")
     result: dict[str, Any] = {
@@ -179,7 +181,7 @@ async def evaluate_adjustment_triggers(
         session.add(AuditLog(member_id=member_id, action="adjustment.triggered",
                              target=f"adjustment:{scene_key}:{space_id}",
                              detail_json='{"scene_name": "%s"}' % plan["scene_name"],
-                             created_at=current))
+                             created_at=local_to_utc_naive(current)))
         await session.commit()
         result["triggered"].append({"scene_key": scene_key, "space_id": space_id})
         for action in plan["actions"]:

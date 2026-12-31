@@ -145,6 +145,8 @@ class ChatService:
         channel: str = "",
         channel_ref: str = "",
     ) -> dict[str, Any]:
+        if getattr(member, "enabled", True) is False:
+            raise HTTPException(status.HTTP_403_FORBIDDEN, "member is disabled")
         message = message.strip()
         if not message:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "message is empty")
@@ -311,7 +313,8 @@ class ChatService:
         except Exception:  # noqa: BLE001
             logger.exception("chat.preferences_query_failed", member_id=member_id)
             return {}
-        return {row.key: (row.value_json or row.value or "") for row in rows}
+        return {row.key: (row.value_json or row.value or "")[:200]
+                for row in rows[:30]}
 
     async def _allow_slow_path(self, member_id: int) -> bool:
         if self._slow_limit <= 0:
@@ -474,6 +477,29 @@ class ChatService:
                 chat_session.updated_at = utcnow()
             await session.commit()
 
+        # 学习闭环：慢路径成功执行回流候选规则（带 member，敏感过滤在 store）
+        # 并回写短时上下文，统一指代承接。
+        if route_status == "executed" and self._fast_path is not None:
+            try:
+                actions = []
+                for item in tool_trace:
+                    if item.get("tool") == "call_service" and \
+                            (item.get("result") or {}).get("ok"):
+                        args = item.get("args") or {}
+                        actions.append({
+                            "domain": args.get("domain"),
+                            "service": args.get("service"),
+                            "entity_id": args.get("entity_id"),
+                            "data": args.get("data") or {},
+                        })
+                if actions:
+                    self._fast_path.propose_candidate(
+                        user_text, actions, source="slow_path",
+                        member_id=member.id)
+                    self._fast_path.remember_external(
+                        member.id, session_id, actions)
+            except Exception:  # noqa: BLE001
+                logger.exception("chat.candidate_propose_failed")
         # 自动记忆通道：成功路径尽力抽取可沉淀的长期偏好，失败静默不影响回复
         # 常识积累候选 sink：record_from_chat 自带 enabled/confidence 门禁与容错
         if route_status not in {"degraded", "timeout", "error", "rate_limited"}:
@@ -511,21 +537,26 @@ class ChatService:
             "latency_ms": route_result.latency_ms,
             "rule_id": route_result.rule_id,
         }
-        async with self._session_factory() as session:
-            session.add(
-                ChatMessage(
-                    session_id=session_id,
-                    role="assistant",
-                    content=route_result.reply,
-                    tool_calls_json=json.dumps(
-                        {"tool_calls": tool_trace, "route": route_meta}, ensure_ascii=False
-                    )[:8000],
+        try:
+            async with self._session_factory() as session:
+                session.add(
+                    ChatMessage(
+                        session_id=session_id,
+                        role="assistant",
+                        content=route_result.reply,
+                        tool_calls_json=json.dumps(
+                            {"tool_calls": tool_trace, "route": route_meta},
+                            ensure_ascii=False
+                        )[:8000],
+                    )
                 )
-            )
-            chat_session = await session.get(ChatSession, session_id)
-            if chat_session is not None:
-                chat_session.updated_at = utcnow()
-            await session.commit()
+                chat_session = await session.get(ChatSession, session_id)
+                if chat_session is not None:
+                    chat_session.updated_at = utcnow()
+                await session.commit()
+        except Exception:  # noqa: BLE001 - 已执行后落盘失败静默，不重复执行
+            logger.exception("chat.fast_path_persist_failed",
+                             session_id=session_id)
         return {
             "session_id": session_id,
             "reply": route_result.reply,
@@ -640,7 +671,6 @@ class ChatService:
                     "final_reply": "相同操作已在待确认中或刚被处理，请到提案页查看。",
                     "stop": True,
                 }
-            await self._publish("proposal.created", record)
             return {
                 "persist": {
                     "ok": False,
@@ -656,12 +686,13 @@ class ChatService:
                 "stop": True,
             }
 
-        payload = dict(action.get("data") or {})
-        if action.get("entity_id"):
-            payload["entity_id"] = action["entity_id"]
+        checked = guard.actions[0]
+        payload = dict(checked.get("data") or {})
+        if checked.get("entity_id"):
+            payload["entity_id"] = checked["entity_id"]
         try:
             output = await self._adapter.call_service(
-                action["domain"], action["service"], payload
+                checked["domain"], checked["service"], payload
             )
         except Exception as exc:  # noqa: BLE001 - 失败如实返回，不自动重试
             logger.warning("chat.call_service_failed", entity_id=action.get("entity_id"))
@@ -677,7 +708,8 @@ class ChatService:
     ) -> dict[str, Any]:
         raw = str(args.get("yaml") or "")
         try:
-            config = parse_automation(raw, self._config.whitelist())
+            config = parse_automation(raw, self._config.whitelist(), member=member,
+                                      control_patterns=await self._control_patterns(member))
         except AutomationValidationError as exc:
             return {
                 "persist": {"ok": False, "error": str(exc)[:300]},
@@ -718,6 +750,20 @@ class ChatService:
             "final_reply": "已生成自动化草稿，请检查 YAML 并确认后才会写入 Home Assistant。",
             "stop": True,
         }
+
+    async def _control_patterns(self, member: Member) -> list[str]:
+        if member.role == "admin":
+            return ["*"]
+        async with self._session_factory() as session:
+            rows = (
+                await session.scalars(
+                    select(MemberEntityPermission).where(
+                        MemberEntityPermission.member_id == member.id,
+                        MemberEntityPermission.can_control.is_(True),
+                    )
+                )
+            ).all()
+        return [row.entity_pattern for row in rows]
 
     async def _view_patterns(self, member: Member) -> list[str] | None:
         if member.role == "admin":
@@ -791,7 +837,8 @@ class ChatService:
 
             raw = (yaml_content or draft.yaml_content).strip()
             try:
-                config = parse_automation(raw, self._config.whitelist())
+                config = parse_automation(raw, self._config.whitelist(), member=member,
+                                      control_patterns=await self._control_patterns(member))
             except AutomationValidationError as exc:
                 raise HTTPException(
                     status.HTTP_422_UNPROCESSABLE_ENTITY, f"invalid automation: {exc}"
@@ -953,3 +1000,5 @@ class ChatService:
             )
             await session.delete(chat_session)
             await session.commit()
+        if self._fast_path is not None:
+            self._fast_path.clear_context(member_id, session_id)

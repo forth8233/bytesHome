@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -77,7 +78,19 @@ async def import_workbook(
     imported_by: int | None = None,
     force: bool = False,
 ) -> dict[str, Any]:
-    parsed = parse_workbook(path)
+    # 解析走线程池，不阻塞事件循环
+    parsed = await asyncio.to_thread(parse_workbook, path)
+    # 错误行超阈值整批拒绝（>10% 且 >10 行）
+    if parsed.error_count > 10 and parsed.total_rows and \
+            parsed.error_count > parsed.total_rows * 0.1:
+        return {
+            "imported": False,
+            "error": "too many invalid rows, batch rejected",
+            "errors": parsed.errors,
+            "error_count": parsed.error_count,
+            "total_rows": parsed.total_rows,
+            "sha256": parsed.sha256,
+        }
     if not parsed.entries:
         return {
             "imported": False,
@@ -87,7 +100,6 @@ async def import_workbook(
         }
 
     async with session_factory() as session:
-        await seed_pdf_entries(session)
         existing = (
             await session.execute(
                 select(VoiceImportBatch.id).where(
@@ -105,6 +117,10 @@ async def import_workbook(
                 "alias_rows": parsed.alias_rows,
             }
 
+        # 全量替换：删旧非自定义条目（保留 type=2 用户自定义），再导入+种子
+        await session.execute(
+            delete(VoiceLexiconEntry).where(VoiceLexiconEntry.entry_type != 2))
+        await seed_pdf_entries(session)
         updated_at = utcnow()
         for start in range(0, len(parsed.entries), BATCH_SIZE):
             chunk = parsed.entries[start : start + BATCH_SIZE]

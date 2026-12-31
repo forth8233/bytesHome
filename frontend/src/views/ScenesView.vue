@@ -66,8 +66,16 @@ const entityOptions = () =>
 
 async function activateScene(row) {
   try {
-    await api.post(`/scenes/ha/${row.entity_id}/activate`)
-    message.success(`已执行场景「${row.name}」`)
+    const { data } = await api.post(`/scenes/ha/${row.entity_id}/activate`)
+    if (data.requires_confirm) {
+      dialog.warning({
+        title: '确认执行场景',
+        content: `场景「${row.name}」含高风险动作，已生成待确认提案 #${data.proposal?.id}，请到提案页确认。`,
+        positiveText: '知道了',
+      })
+    } else {
+      message.success(`已执行场景「${row.name}」`)
+    }
     load()
   } catch (error) {
     message.error(errorMessage(error))
@@ -94,8 +102,16 @@ function confirmDeleteScene(row) {
 
 async function runScript(row) {
   try {
-    await api.post(`/scenes/scripts/${row.entity_id}/activate`)
-    message.success(`已执行脚本「${row.name}」`)
+    const { data } = await api.post(`/scenes/scripts/${row.entity_id}/activate`)
+    if (data.requires_confirm) {
+      dialog.warning({
+        title: '确认执行脚本',
+        content: `脚本「${row.name}」含高风险动作，已生成待确认提案 #${data.proposal?.id}，请到提案页确认。`,
+        positiveText: '知道了',
+      })
+    } else {
+      message.success(`已执行脚本「${row.name}」`)
+    }
     load()
   } catch (error) {
     message.error(errorMessage(error))

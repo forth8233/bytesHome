@@ -29,14 +29,15 @@ async def list_proposals(
     risk_level: str | None = None,
 ) -> dict[str, Any]:
     return await _service(request).list(
-        page=page, page_size=page_size, status=status, risk_level=risk_level
+        page=page, page_size=page_size, status=status, risk_level=risk_level,
+        member=user,
     )
 
 
 @router.get("/{proposal_id}")
 async def get_proposal(proposal_id: int, user: CurrentUser, request: Request) -> dict[str, Any]:
     try:
-        return await _service(request).get(proposal_id)
+        return await _service(request).get(proposal_id, member=user)
     except ProposalError as exc:
         raise _translate(exc) from exc
 
