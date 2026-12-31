@@ -483,3 +483,15 @@ async def confirm_candidate(
     if not engine.confirm_candidate(payload.phrase):
         raise HTTPException(status.HTTP_404_NOT_FOUND, "candidate not found")
     return {"confirmed": True, "phrase": payload.phrase}
+
+
+@router.post("/candidates/reject")
+async def reject_candidate(
+    payload: CandidateConfirmIn, user: AdminUser, request: Request
+) -> dict[str, Any]:
+    engine = getattr(request.app.state, "fast_path", None)
+    if engine is None:
+        raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "fast path is not available")
+    if not engine.reject_candidate(payload.phrase):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "candidate not found")
+    return {"rejected": True, "phrase": payload.phrase}

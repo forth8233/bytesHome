@@ -5,6 +5,7 @@ import ConfigView from './views/ConfigView.vue'
 import LoginView from './views/LoginView.vue'
 import MemoriesView from './views/MemoriesView.vue'
 import ProposalsView from './views/ProposalsView.vue'
+import CandidatesView from './views/CandidatesView.vue'
 import ScenesView from './views/ScenesView.vue'
 import TimersView from './views/TimersView.vue'
 import SpacesView from './views/SpacesView.vue'
@@ -19,6 +20,7 @@ const router = createRouter({
     { path: '/', redirect: '/spaces' },
     { path: '/chat', component: ChatView },
     { path: '/proposals', component: ProposalsView },
+    { path: '/candidates', component: CandidatesView, meta: { adminOnly: true } },
     { path: '/scenes', component: ScenesView, meta: { adminOnly: true } },
     { path: '/timers', component: TimersView },
     { path: '/audit', component: AuditView, meta: { adminOnly: true } },

@@ -331,7 +331,11 @@ async def test_fast_path_executes_without_llm(env) -> None:
 
 
 async def test_shorthand_all_lights(env) -> None:
+    # 裸「关灯」多房间无推断信号：落澄清不默认全屋；显式全屋说法才全关
     result = await env.engine.route(member(), "关灯")
+    assert result.status == "clarify"
+    assert env.adapter.calls == []
+    result = await env.engine.route(member(), "关所有灯")
     assert result.status == "executed"
     assert len(env.adapter.calls) == 1
     assert set(env.adapter.calls[0][2]["entity_id"]) == {
@@ -391,7 +395,7 @@ async def test_denied_when_entity_not_whitelisted(env) -> None:
         FPConfig(entity_allow=("light.living",))
     )
     await engine.reload()
-    result = await engine.route(member(), "关灯")
+    result = await engine.route(member(), "关所有灯")
     assert result.status == "denied"
     assert adapter.calls == []
     assert "安全策略拦截" in result.reply

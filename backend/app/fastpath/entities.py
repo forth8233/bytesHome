@@ -119,6 +119,33 @@ class EntityResolver:
             refs, target, domain, want_control=want_control, shorthand=True
         )
 
+    def list_refs(
+        self,
+        domain: str | None,
+        states: dict[str, dict],
+        *,
+        member=None,
+        view_patterns: list[str] | None = None,
+        want_control: bool = False,
+    ) -> list[EntityRef]:
+        """列出某 domain 的全部可见实体（聚合查询/房间推断用），按区域+名称排序。"""
+        refs = self._build_refs(states, domain)
+        if view_patterns is not None and member is not None and member.role != "admin":
+            refs = [
+                ref
+                for ref in refs
+                if any(fnmatch.fnmatchcase(ref.entity_id, pattern) for pattern in view_patterns)
+            ]
+        elif view_patterns is not None and member is None:
+            refs = [
+                ref
+                for ref in refs
+                if any(fnmatch.fnmatchcase(ref.entity_id, pattern) for pattern in view_patterns)
+            ]
+        if want_control:
+            refs = [ref for ref in refs if ref.can_control]
+        return sorted(refs, key=lambda ref: (ref.area_id or "", ref.name, ref.entity_id))
+
     def resolve_in_area(
         self,
         area_text: str,
@@ -144,18 +171,21 @@ class EntityResolver:
         return Resolution("ok", matched, room_text=room_text)
 
     def _build_refs(self, states: dict[str, dict], domain: str | None) -> list[EntityRef]:
+        alias_by_entity = {record.entity_id: record for record in self._aliases}
         refs: dict[str, EntityRef] = {}
         for entity_id, state in states.items():
             entity_domain = entity_id.split(".", 1)[0]
             if domain and entity_domain != domain:
                 continue
             attributes = (state or {}).get("attributes") or {}
+            alias = alias_by_entity.get(entity_id)
             refs[entity_id] = EntityRef(
                 entity_id=entity_id,
                 name=str(attributes.get("friendly_name") or entity_id),
-                area_id=self._area_of(entity_id),
+                # registry 区域优先，别名区域兜底（聚合分组/房间推断靠它）
+                area_id=self._area_of(entity_id) or (alias.area_id if alias else None),
                 domain=entity_domain,
-                can_control=True,
+                can_control=alias.can_control if alias else True,
             )
         known = set(refs)
         for alias in self._aliases:

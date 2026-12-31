@@ -367,8 +367,14 @@ async def test_guard_denies_unlisted_entity(env) -> None:
 
 async def test_unsupported_target_falls_back_to_slow_path(env) -> None:
     assert await env.engine.route(admin(), "客厅调亮一点") is None
-    assert await env.engine.route(admin(), "把客厅灯打开然后关闭卧室灯") is None
     assert env.adapter.calls == []
+    # 「然后」复合句现由组合指令层逐分句规划后一次执行
+    env.adapter.cache.states["light.living"]["state"] = "off"
+    result = await env.engine.route(admin(), "把客厅灯打开然后关闭卧室灯")
+    assert result is not None and result.status == "executed", result
+    assert {call[2]["entity_id"] for call in env.adapter.calls} == {
+        "light.living", "light.bedroom",
+    }
 
 
 async def test_disabled_voice_restores_old_path(client, parser) -> None:

@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import fnmatch
 import json
 import re
 import time
 import uuid
 from collections import Counter, deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any
 
@@ -15,6 +16,7 @@ from sqlalchemy import select
 from app.db.models import (
     EntityAlias,
     IntentRule,
+    Member,
     MemberEntityPermission,
     ScheduledTask,
     VoiceDeviceProfile,
@@ -32,7 +34,14 @@ from app.fastpath.emotional import (
 from app.fastpath.asr import correct as asr_correct
 from app.fastpath.context import ContextStore, ShortContext, resolve_reference
 from app.fastpath.disambiguation import confidence_for, rank_candidates
-from app.fastpath.grammar import UNIT_BY_DOMAIN, ParsedIntent, parse_choice, parse_intent
+from app.fastpath.expand import AggregateQuery, detect_aggregate, is_inert_clause, split_clauses
+from app.fastpath.grammar import (
+    UNIT_BY_DOMAIN,
+    ParsedIntent,
+    parse_choice,
+    parse_intent,
+    strip_domain_words,
+)
 from app.fastpath.learning import CandidateRuleStore, CounterStore, MissStore
 from app.fastpath.lexicon_governance import filter_entries
 from app.fastpath.intercept import detect_negation, detect_time_markers
@@ -118,6 +127,33 @@ class RouteResult:
             "candidates": self.candidates,
             "confidence": self.confidence,
         }
+
+
+@dataclass
+class ClausePlan:
+    """组合指令单个分句的规划结果（只规划、不执行）。
+
+    kind 为意图类型标注（开关/数值调节/媒体/场景/感受/查询/多设备），
+    summary 为逐项汇总用的一句结果；查询分句 actions 为空、is_query=True。
+    """
+
+    clause: str
+    kind: str
+    summary: str
+    actions: list[dict[str, Any]] = field(default_factory=list)
+    entities: list[EntityRef] = field(default_factory=list)
+    is_query: bool = False
+    room_source: str = ""  # 房间推断来源 terminal/occupancy/context
+    room_name: str = ""
+    op: str = ""
+
+
+@dataclass
+class _ClauseOutcome:
+    plan: ClausePlan | None = None
+    # blocked=否定/时间/安防拦截 unresolved=解析不全/歧义 inert=口语填充
+    # pure_time=纯时间前缀（「5分钟后，关灯」单指令的时间部分）
+    failure: str = ""
 
 
 class FastPathEngine:
@@ -331,6 +367,10 @@ class FastPathEngine:
         self._ensure_learning()
         return bool(self._candidate_store and self._candidate_store.confirm(phrase))
 
+    def reject_candidate(self, phrase: str) -> bool:
+        self._ensure_learning()
+        return bool(self._candidate_store and self._candidate_store.reject(phrase))
+
     def list_candidates(self) -> list[dict[str, Any]]:
         self._ensure_learning()
         return self._candidate_store.list_pending() if self._candidate_store else []
@@ -391,11 +431,23 @@ class FastPathEngine:
                 entity_id = str(first.get("entity_id") or "")
                 if entity_id:
                     self._usage[entity_id] += 1
+                    # 最近操作房间：全部动作同属一个房间才记，跨房间组合不猜
+                    areas = {
+                        area
+                        for area in (
+                            self._entity_area(str(action.get("entity_id") or ""))
+                            for action in result.actions
+                        )
+                        if area
+                    }
+                    area_id = areas.pop() if len(areas) == 1 else None
                     self._context.remember(ShortContext(
                         member_id=member.id, session_id=session_id or 0,
                         entity_id=entity_id,
                         entity_name=self._name_of(entity_id),
                         domain=str(first.get("domain") or ""),
+                        area_id=area_id,
+                        area_name=self._area_name(area_id) if area_id else None,
                         last_action=dict(first),
                     ))
             if not result.confidence:
@@ -536,6 +588,34 @@ class FastPathEngine:
             )
             return self._finish(result, started)
 
+        # 聚合查询（哪些灯开着/谁在家）：只读，先于 voice/grammar 防误解析。
+        # 组合句（含分隔符）不在此处理，交组合层逐分句规划（含聚合分句）。
+        if len(split_clauses(text)) < 2:
+            aggregate = detect_aggregate(text)
+            if aggregate is not None:
+                result = await self._aggregate(
+                    member, aggregate, states, resolver, view_patterns
+                )
+                if result is None:
+                    # 在场数据缺失：明确落慢路径，不编造
+                    self._counters["aggregate_no_data"] += 1
+                    self._fallback_reasons["aggregate_no_data"] += 1
+                    return None
+                return self._finish(result, started)
+
+        # 组合指令：一句话多件事，逐分句规划、全部成功才一次执行；
+        # 任一分句被拦截/解析不全整句落慢路径，绝不部分执行。
+        # 返回哨兵 "slow" 表示已判定组合但不合格，绝不退回单句解析。
+        composite = await self._try_composite(
+            member, text, states, resolver, view_patterns, settings, key
+        )
+        if composite == "slow":
+            self._pending.pop(key, None)
+            return None
+        if composite is not None:
+            self._pending.pop(key, None)
+            return self._finish(composite, started)
+
         # 时间限定：解析器处理不了的时间表达（明天/每天/睡前/半小时后等）
         # 整句落慢路径；能处理的（X分钟后/X点/时段）先走定时层，
         # 定时解析失败也不退回立即执行层，避免「半小时后关空调」被立即关机。
@@ -603,6 +683,14 @@ class FastPathEngine:
             self._fallback_reasons["intercepted_multi"] += 1
             return None
 
+        # 裸设备词（开灯/把空调调到26度）多房间候选：先推断当前房间收窄，
+        # 推断不出落澄清，不再默认全屋执行；单设备/同房间/显式全屋不受影响。
+        bare = await self._try_bare_room(
+            member, text, states, resolver, view_patterns, settings, key
+        )
+        if bare is not None:
+            return self._finish(bare, started)
+
         if self._voice is not None and settings.get("voice_enabled", True):
             try:
                 voice_result = self._voice.parse(
@@ -634,16 +722,26 @@ class FastPathEngine:
                     member, rule, states, resolver, view_patterns, settings
                 )
                 return self._finish(result, started)
-            # 情感类主观感受兜底：无匹配场景时按情感词映射设备动作
+            # 情感类主观感受兜底：无匹配场景时按情感词映射设备动作；
+            # 没说房间时先推断当前房间收窄作用域，推断不出保持既有全屋首选。
             feeling = match_emotional(text, self._lexicon_words("feeling_words"))
             if feeling is not None:
+                room_note = ""
+                inferred = None
+                if not feeling.room:
+                    inferred = self._infer_room(member, key, states, settings)
+                    if inferred is not None:
+                        feeling = replace(feeling, room=inferred[1])
+                        room_note = f"按{inferred[1]}推断，"
                 emotional_actions = build_emotional_actions(
                     feeling, states, resolver, view_patterns
                 )
                 if emotional_actions:
+                    if inferred is not None:
+                        self._counters[f"room_inferred_{inferred[2]}"] += 1
                     result = await self._emotional(
                         member, feeling, emotional_actions,
-                        states, settings, key,
+                        states, settings, key, reply_note=room_note,
                     )
                     if result is not None:
                         return self._finish(result, started)
@@ -693,6 +791,22 @@ class FastPathEngine:
                     "intent": None,
                 }
             if markers:
+                # 组合句含时间分句：整句落慢路径，预览不报定时命中
+                clauses = split_clauses(text)
+                if len(clauses) >= 2 and not (
+                    len(clauses) == 2
+                    and self._is_pure_time_clause(clauses[0])
+                ):
+                    return {
+                        "text": text,
+                        "route": "slow_path",
+                        "intercept": {"kind": "composite_time", "marker": ",".join(
+                            item.marker for item in markers
+                        )},
+                        "scene_rule": None,
+                        "voice": None,
+                        "intent": None,
+                    }
                 spec = parse_schedule(text)
                 return {
                     "text": text,
@@ -718,6 +832,84 @@ class FastPathEngine:
         resolver = EntityResolver(self._aliases, getattr(self._adapter, "registry", None))
         view_patterns = await self._view_patterns(member)
         settings = self._settings()
+        # 聚合查询 / 组合指令预览：与 route 同一规划层，只规划不执行
+        if len(split_clauses(text)) < 2:
+            aggregate = detect_aggregate(text)
+            if aggregate is not None:
+                if aggregate.kind == "presence":
+                    reply = await self._presence_reply(
+                        aggregate, states, view_patterns, member
+                    )
+                else:
+                    reply = self._aggregate_domain_reply(
+                        aggregate, states, resolver, view_patterns, member
+                    )
+                return {
+                    "text": text,
+                    "route": "fast_path" if reply is not None else "slow_path",
+                    "aggregate": {
+                        "kind": aggregate.kind,
+                        "domain": aggregate.domain,
+                        "reply": reply,
+                    },
+                    "scene_rule": None,
+                    "voice": None,
+                    "intent": None,
+                }
+        else:
+            key = (member.id, 0)
+            outcomes = [
+                await self._plan_clause(
+                    clause, member, states, resolver, view_patterns, settings, key
+                )
+                for clause in split_clauses(text)
+            ]
+            plans = [o.plan for o in outcomes if o.plan is not None]
+            failures = [
+                o for o in outcomes if o.plan is None and o.failure != "inert"
+            ]
+            if len(plans) >= 2 and not failures:
+                actions = [action for plan in plans for action in plan.actions]
+                payload: dict[str, Any] = {
+                    "text": text,
+                    "route": "fast_path",
+                    "composite": [
+                        {
+                            "clause": plan.clause,
+                            "kind": plan.kind,
+                            "summary": plan.summary,
+                            "is_query": plan.is_query,
+                        }
+                        for plan in plans
+                    ],
+                    "actions": actions,
+                    "scene_rule": None,
+                    "voice": None,
+                    "intent": None,
+                }
+                if actions:
+                    guard = await self._guard.check(
+                        actions, member=member, source="chat_fast_path"
+                    )
+                    payload["guard"] = {
+                        "passed": guard.passed,
+                        "requires_confirm": guard.requires_confirm,
+                        "risk_level": guard.risk_level,
+                        "reasons": guard.reasons,
+                    }
+                return payload
+            if plans and failures and not (
+                len(plans) == 1
+                and all(f.failure == "pure_time" for f in failures)
+            ):
+                return {
+                    "text": text,
+                    "route": "slow_path",
+                    "composite_fallback": failures[0].failure,
+                    "scene_rule": None,
+                    "voice": None,
+                    "intent": None,
+                }
         voice_preview: dict[str, Any] | None = None
         if self._voice is not None and settings.get("voice_enabled", True):
             try:
@@ -882,6 +1074,812 @@ class FastPathEngine:
             "fast_path" if resolution.status == "ok" or voice_hit else "slow_path"
         )
         return payload
+
+    # ---------- 聚合查询 ----------
+
+    async def _aggregate(
+        self,
+        member,
+        query: AggregateQuery,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+    ) -> RouteResult | None:
+        """聚合查询只读不执行；presence 无数据返回 None 落慢路径，不编造。"""
+        if query.kind == "presence":
+            reply = await self._presence_reply(query, states, view_patterns, member)
+            if reply is None:
+                return None
+            self._counters["aggregate_presence_query"] += 1
+            return RouteResult(status="executed", reply=reply, confidence=0.95)
+        reply = self._aggregate_domain_reply(
+            query, states, resolver, view_patterns, member
+        )
+        self._counters["aggregate_query"] += 1
+        return RouteResult(status="executed", reply=reply, confidence=0.95)
+
+    @staticmethod
+    def _state_is_on(domain: str, state: dict | None) -> bool:
+        value = str((state or {}).get("state") or "").lower()
+        if domain == "climate":
+            return value not in ("off", "unknown", "unavailable", "")
+        if domain == "cover":
+            if value in ("open", "opening"):
+                return True
+            position = ((state or {}).get("attributes") or {}).get("current_position")
+            return isinstance(position, (int, float)) and position > 0
+        if domain == "media_player":
+            return value in ("on", "playing", "paused")
+        if domain == "lock":
+            return value == "unlocked"
+        return value in ("on", "open")
+
+    @staticmethod
+    def _state_is_off(domain: str, state: dict | None) -> bool:
+        value = str((state or {}).get("state") or "").lower()
+        if domain == "cover":
+            if value in ("closed", "closing"):
+                return True
+            position = ((state or {}).get("attributes") or {}).get("current_position")
+            return isinstance(position, (int, float)) and position == 0
+        if domain == "lock":
+            return value == "locked"
+        return value in ("off", "closed")
+
+    def _aggregate_domain_reply(
+        self,
+        query: AggregateQuery,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        member,
+    ) -> str:
+        refs = resolver.list_refs(
+            query.domain, states, member=member,
+            view_patterns=view_patterns, want_control=False,
+        )
+        check = self._state_is_on if query.state_on else self._state_is_off
+        matched = [ref for ref in refs if check(query.domain, states.get(ref.entity_id))]
+        if query.domain == "climate":
+            label = "在运行" if query.state_on else "关着"
+        elif query.domain == "lock":
+            label = "开着" if query.state_on else "锁着"
+        else:
+            label = "开着" if query.state_on else "关着"
+        if not matched:
+            return f"没有{query.word}{label}。"
+        groups: dict[str, list[str]] = {}
+        for ref in matched:
+            area_label = (
+                self._area_name(ref.area_id) or ref.area_id or "未分区"
+            )
+            groups.setdefault(area_label, []).append(ref.name)
+        unit = {
+            "light": "盏", "climate": "台", "cover": "幅", "media_player": "台",
+            "fan": "台", "humidifier": "台", "switch": "个", "lock": "把",
+        }.get(query.domain, "个")
+        detail = "；".join(
+            f"{area}：{'、'.join(names)}" for area, names in groups.items()
+        )
+        return f"{label}的{query.word}共 {len(matched)} {unit}：{detail}。"
+
+    def _presence_map(self) -> dict[str, Any]:
+        try:
+            global_settings = self._config.global_settings() or {}
+        except Exception:  # noqa: BLE001 - 配置异常按未配置处理，落慢路径
+            return {}
+        value = global_settings.get("presence_map")
+        return value if isinstance(value, dict) else {}
+
+    async def _member_names(self, member_ids: list[int]) -> dict[int, str]:
+        if not member_ids:
+            return {}
+        try:
+            async with self._session_factory() as session:
+                rows = (
+                    await session.scalars(
+                        select(Member).where(Member.id.in_(member_ids))
+                    )
+                ).all()
+        except Exception:  # noqa: BLE001 - 查不到名字用成员编号兜底，不编造
+            logger.exception("fast_path.member_names_failed")
+            return {}
+        return {
+            row.id: (row.display_name or row.username or f"成员{row.id}")
+            for row in rows
+        }
+
+    async def _presence_reply(
+        self,
+        query: AggregateQuery,
+        states: dict[str, dict],
+        view_patterns: list[str] | None,
+        member,
+    ) -> str | None:
+        presence_map = self._presence_map()
+        if not presence_map:
+            return None
+        # member_id -> home/away/unknown（多实体合并：home > away > unknown）
+        status_by_member: dict[int, str] = {}
+        for entity_id, raw_member in presence_map.items():
+            if (
+                view_patterns is not None
+                and getattr(member, "role", "") != "admin"
+                and not any(
+                    fnmatch.fnmatchcase(str(entity_id), pattern)
+                    for pattern in view_patterns
+                )
+            ):
+                continue
+            try:
+                member_id = int(raw_member)
+            except (TypeError, ValueError):
+                continue
+            value = str((states.get(str(entity_id)) or {}).get("state") or "").lower()
+            if value in ("home", "on"):
+                status = "home"
+            elif value in ("not_home", "off", "away"):
+                status = "away"
+            else:
+                status = "unknown"
+            current = status_by_member.get(member_id)
+            rank = {"home": 2, "away": 1, "unknown": 0}
+            if current is None or rank[status] > rank[current]:
+                status_by_member[member_id] = status
+        if not status_by_member or all(
+            status == "unknown" for status in status_by_member.values()
+        ):
+            return None
+        names = await self._member_names(sorted(status_by_member))
+
+        def label(member_id: int) -> str:
+            return names.get(member_id) or f"成员{member_id}"
+
+        home = [label(mid) for mid, s in sorted(status_by_member.items()) if s == "home"]
+        away = [label(mid) for mid, s in sorted(status_by_member.items()) if s == "away"]
+        unknown = [
+            label(mid) for mid, s in sorted(status_by_member.items()) if s == "unknown"
+        ]
+        parts: list[str] = []
+        if query.presence_question:
+            parts.append(
+                f"家里有人：{'、'.join(home)}" if home else "家里没人"
+            )
+        else:
+            parts.append(f"在家：{'、'.join(home) if home else '无'}")
+        if away:
+            parts.append(f"不在家：{'、'.join(away)}")
+        if unknown:
+            parts.append(f"状态未知：{'、'.join(unknown)}")
+        return "；".join(parts) + "。"
+
+
+    # ---------- 房间推断 ----------
+
+    def _entity_area(self, entity_id: str) -> str | None:
+        area_id = self._area_of(entity_id)
+        if area_id:
+            return area_id
+        for alias in self._aliases:
+            if alias.entity_id == entity_id and alias.area_id:
+                return alias.area_id
+        return None
+
+    def _known_areas(self) -> dict[str, str]:
+        """area_id -> 区域名（registry 优先，别名区域补 id）。"""
+        registry = getattr(self._adapter, "registry", None)
+        areas: dict[str, str] = {}
+        for area_id, item in (getattr(registry, "areas", {}) or {}).items():
+            name = ""
+            if isinstance(item, dict):
+                name = str(item.get("name") or "")
+            areas[str(area_id)] = name or self._area_name(str(area_id)) or str(area_id)
+        for alias in self._aliases:
+            if alias.area_id and alias.area_id not in areas:
+                areas[alias.area_id] = self._area_name(alias.area_id) or alias.area_id
+        return areas
+
+    def _resolve_area_value(self, value: str) -> tuple[str | None, str]:
+        """把配置/上下文里的区域标识（id 或名字）归一为 (area_id, 区域名)。"""
+        value = str(value or "").strip()
+        areas = self._known_areas()
+        if value in areas:
+            return value, areas[value]
+        for area_id, name in areas.items():
+            if normalize(name) == normalize(value):
+                return area_id, name
+        return value or None, value
+
+    def _infer_room(
+        self,
+        member,
+        key: tuple[int, int],
+        states: dict[str, dict],
+        settings: dict[str, Any],
+    ) -> tuple[str | None, str, str] | None:
+        """推断当前房间：语音终端设置 > 唯一有人房间 > 短时上下文最近操作房间。
+
+        返回 (area_id, 区域名, 来源)；多房间同时有人或无信号返回 None，
+        不跨房间猜（多房间有人时也不退回上下文，避免猜错房间）。
+        """
+        terminal = str(settings.get("voice_terminal_area_id") or "").strip()
+        if terminal:
+            area_id, area_name = self._resolve_area_value(terminal)
+            return area_id, area_name, "terminal"
+
+        occupied: dict[str, str] = {}
+        known = self._known_areas()
+        for entity_id, state in states.items():
+            if not entity_id.startswith("binary_sensor."):
+                continue
+            attributes = (state or {}).get("attributes") or {}
+            if attributes.get("device_class") not in ("motion", "occupancy", "presence"):
+                continue
+            if str((state or {}).get("state") or "").lower() != "on":
+                continue
+            area_id = self._entity_area(entity_id)
+            if area_id:
+                occupied[area_id] = known.get(area_id) or self._area_name(area_id) or area_id
+                continue
+            friendly = str(attributes.get("friendly_name") or "")
+            for known_id, known_name in known.items():
+                if known_name and known_name in friendly:
+                    occupied[known_id] = known_name
+                    break
+        if len(occupied) > 1:
+            return None
+        if len(occupied) == 1:
+            area_id, area_name = next(iter(occupied.items()))
+            return area_id, area_name, "occupancy"
+
+        ctx = self._context.get(key[0], key[1])
+        if ctx is not None and (ctx.area_id or ctx.area_name):
+            area_id, area_name = self._resolve_area_value(
+                ctx.area_id or ctx.area_name or ""
+            )
+            if ctx.area_name:
+                area_name = ctx.area_name
+            return area_id, area_name, "context"
+        return None
+
+    def _room_key(self, ref: EntityRef) -> str | None:
+        if ref.area_id:
+            return ref.area_id
+        for area_id, name in self._known_areas().items():
+            if name and name in ref.name:
+                return area_id
+        return None
+
+    def _refs_in_room(
+        self, refs: list[EntityRef], inferred: tuple[str | None, str, str]
+    ) -> list[EntityRef]:
+        area_id, area_name, _ = inferred
+        result = []
+        for ref in refs:
+            if area_id and ref.area_id == area_id:
+                result.append(ref)
+            elif area_name and area_name in ref.name:
+                result.append(ref)
+            elif area_name and self._area_name(ref.area_id) == area_name:
+                result.append(ref)
+        return result
+
+    def _bare_scope(
+        self,
+        intent: ParsedIntent,
+        member,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+        key: tuple[int, int],
+    ) -> dict[str, Any] | None:
+        """裸设备词多房间候选判定；非裸/单设备/同房间/显式全屋返回 None 走原路径。"""
+        if intent.kind != "control" or not intent.domain or intent.explicit_all:
+            return None
+        if strip_domain_words(intent.target or "") != "":
+            return None
+        candidates = resolver.list_refs(
+            intent.domain, states, member=member,
+            view_patterns=view_patterns, want_control=True,
+        )
+        if len(candidates) <= 1:
+            return None
+        if len({self._room_key(ref) for ref in candidates}) <= 1:
+            return None
+        inferred = self._infer_room(member, key, states, settings)
+        inferred_refs = self._refs_in_room(candidates, inferred) if inferred else []
+        return {
+            "candidates": candidates,
+            "inferred": inferred,
+            "inferred_refs": inferred_refs,
+        }
+
+    async def _try_bare_room(
+        self,
+        member,
+        text: str,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+        key: tuple[int, int],
+    ) -> RouteResult | None:
+        """「开灯」类裸设备词：推断出房间只动该房间，推断不出落澄清。"""
+        intent = parse_intent(text)
+        if intent is None or not intent.service:
+            return None
+        scope = self._bare_scope(
+            intent, member, states, resolver, view_patterns, settings, key
+        )
+        if scope is None:
+            return None
+        inferred = scope["inferred"]
+        if scope["inferred_refs"]:
+            self._counters[f"room_inferred_{inferred[2]}"] += 1
+            return await self._control(
+                member, intent, states, resolver, view_patterns, settings, key,
+                preselected=scope["inferred_refs"],
+                reply_note=f"按{inferred[1]}推断，",
+            )
+        if inferred is not None:
+            self._counters["room_inferred_no_device"] += 1
+        else:
+            self._counters["room_inference_none"] += 1
+        self._counters["room_bare_clarify"] += 1
+        return self._clarify(member, intent, scope["candidates"], settings, key)
+
+
+    # ---------- 组合指令（多设备 × 多意图） ----------
+
+    async def _try_composite(
+        self,
+        member,
+        text: str,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+        key: tuple[int, int],
+    ) -> RouteResult | str | None:
+        """一句话多件事：逐分句规划，全部成功才合并一次执行。
+
+        返回 None = 不是组合句，走原路径（如「客厅灯，关掉」单指令带逗号）；
+        返回 "slow" = 已判定组合但有分句被拦截/解析不全/歧义，整句落慢
+        路径且零执行，绝不退回单句解析只执行其中一句（含查询也不答）。
+        """
+        if text.strip().startswith("/"):
+            return None
+        clauses = split_clauses(text)
+        if len(clauses) < 2:
+            return None
+        if len(clauses) > 8:
+            self._counters["composite_fallback_too_many"] += 1
+            self._fallback_reasons["composite_too_many"] += 1
+            return "slow"
+        outcomes = [
+            await self._plan_clause(
+                clause, member, states, resolver, view_patterns, settings, key
+            )
+            for clause in clauses
+        ]
+        plans = [outcome.plan for outcome in outcomes if outcome.plan is not None]
+        failures = [
+            outcome
+            for outcome in outcomes
+            if outcome.plan is None and outcome.failure != "inert"
+        ]
+        if not plans:
+            # 没有一个分句可行动：不是组合句（如「客厅灯，关掉」），走原路径
+            return None
+        if failures:
+            # 纯时间前缀 + 单个可行动分句（「5分钟后，关客厅灯」）是单指令
+            if (
+                len(plans) == 1
+                and all(failure.failure == "pure_time" for failure in failures)
+                and outcomes[0].failure == "pure_time"
+            ):
+                return None
+            reason = failures[0].failure or "unresolved"
+            self._counters[f"composite_fallback_{reason}"] += 1
+            self._fallback_reasons[f"composite_{reason}"] += 1
+            logger.info(
+                "fast_path.composite_fallback",
+                reason=reason,
+                text=text[:80],
+            )
+            return "slow"
+        if len(plans) < 2:
+            # 只有一个可行动分句、其余是口语填充：单指令，走原路径
+            return None
+        return await self._execute_composite(member, plans, settings, key, text)
+
+    async def _execute_composite(
+        self,
+        member,
+        plans: list[ClausePlan],
+        settings: dict[str, Any],
+        key: tuple[int, int],
+        original: str,
+    ) -> RouteResult:
+        """合并分句动作（去重）、guard 一次校验、限流只计一次、执行一次。
+
+        执行顺序按分句顺序（_execute 只合并相邻同服务调用）；回复逐项汇总
+        并标注分句原文与意图类型。控制+查询混合时查询只读、结果分开汇总。
+        """
+        actions: list[dict[str, Any]] = []
+        seen_actions: set[str] = set()
+        for plan in plans:
+            for action in plan.actions:
+                signature = json.dumps(action, sort_keys=True, ensure_ascii=False)
+                if signature in seen_actions:
+                    continue
+                seen_actions.add(signature)
+                actions.append(dict(action))
+        entities: list[EntityRef] = []
+        seen_entities: set[str] = set()
+        for plan in plans:
+            for ref in plan.entities:
+                if ref.entity_id not in seen_entities:
+                    seen_entities.add(ref.entity_id)
+                    entities.append(ref)
+            if plan.room_source:
+                self._counters[f"room_inferred_{plan.room_source}"] += 1
+        summary = "\n".join(
+            f"{index + 1}. {plan.clause}（{plan.kind}）：{plan.summary}"
+            for index, plan in enumerate(plans)
+        )
+        if not actions:
+            self._counters["composite_query"] += 1
+            self._counters["composite_clauses"] += len(plans)
+            return RouteResult(
+                status="executed", reply=summary, actions=[], confidence=0.92
+            )
+        if not self._allow_rate(
+            member.id, int(settings["member_rate_limit_per_minute"])
+        ):
+            self._counters["rate_limited"] += 1
+            return RouteResult(status="denied", reply="操作太频繁了，请稍后再试。")
+        guard = await self._guard.check(
+            actions, member=member, source="chat_fast_path"
+        )
+        intent = ParsedIntent(kind="control", original=original)
+        if not guard.passed:
+            reason = "; ".join(guard.reasons)[:300]
+            await self._audit(
+                member,
+                "fast_path.denied",
+                target=original[:80],
+                detail={"reasons": guard.reasons, "actions": actions},
+            )
+            self._counters["denied"] += 1
+            return RouteResult(
+                status="denied",
+                reply=f"该操作被安全策略拦截：{reason}",
+                actions=actions,
+            )
+        if guard.requires_confirm:
+            result = await self._proposal(member, intent, guard)
+            query_lines = [
+                f"{plan.clause}（{plan.kind}）：{plan.summary}"
+                for plan in plans
+                if plan.is_query
+            ]
+            if query_lines:
+                result.reply = result.reply + "\n查询结果：" + "；".join(query_lines)
+            self._counters["composite_proposal"] += 1
+            return result
+        result = await self._execute(
+            member, intent, guard.actions, key, entities, reply=summary
+        )
+        if result.status == "executed":
+            self._counters["composite_executed"] += 1
+            self._counters["composite_clauses"] += len(plans)
+            result.confidence = 0.92
+        return result
+
+    def _is_pure_time_clause(self, clause: str) -> bool:
+        """分句只是时间表达本身（「5分钟后」），不含动作。"""
+        markers = detect_time_markers(clause, self._lexicon_words("time_words"))
+        if not markers:
+            return False
+        residual = normalize(clause)
+        for marker in markers:
+            residual = residual.replace(marker.marker, "")
+        return len(residual.strip("再过后左右")) <= 1
+
+    async def _plan_clause(
+        self,
+        clause: str,
+        member,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+        key: tuple[int, int],
+    ) -> _ClauseOutcome:
+        """单个分句只规划不执行；意图类型逐分句判定。
+
+        顺序：聚合查询 → 场景精确 → 多设备并列 → grammar（开关/数值/媒体/
+        查询）→ voice parser（相对调节/场景名等 grammar 覆盖不了的）→ 感受词。
+        grammar 优先于 voice：种子词库会把「关客厅灯」解析成调暗，文法更确定。
+        """
+        if is_inert_clause(clause):
+            return _ClauseOutcome(failure="inert")
+        if detect_negation(clause, self._lexicon_words("negation_words")) is not None:
+            return _ClauseOutcome(failure="blocked")
+        time_markers = detect_time_markers(
+            clause, self._lexicon_words("time_words")
+        )
+        if time_markers:
+            if self._is_pure_time_clause(clause):
+                return _ClauseOutcome(failure="pure_time")
+            return _ClauseOutcome(failure="blocked")
+
+        aggregate = detect_aggregate(clause)
+        if aggregate is not None:
+            if aggregate.kind == "presence":
+                reply = await self._presence_reply(
+                    aggregate, states, view_patterns, member
+                )
+                if reply is None:
+                    return _ClauseOutcome(failure="unresolved")
+            else:
+                reply = self._aggregate_domain_reply(
+                    aggregate, states, resolver, view_patterns, member
+                )
+            return _ClauseOutcome(
+                plan=ClausePlan(
+                    clause=clause, kind="查询", summary=reply, is_query=True
+                )
+            )
+
+        rule = match_scene(self._rules, clause, exact=True)
+        if rule is not None:
+            return self._plan_scene(rule, clause, states, resolver, view_patterns)
+
+        multi = self._plan_multi_device(
+            clause, member, states, resolver, view_patterns
+        )
+        if multi is not None:
+            return _ClauseOutcome(plan=multi)
+
+        intent = parse_intent(clause)
+        if intent is not None:
+            outcome = self._plan_grammar(
+                intent, clause, member, states, resolver, view_patterns,
+                settings, key,
+            )
+            if outcome.plan is not None or outcome.failure == "ambiguous":
+                return outcome
+
+        voice_plan = self._plan_voice(
+            clause, member, states, resolver, view_patterns, settings
+        )
+        if voice_plan is not None:
+            return _ClauseOutcome(plan=voice_plan)
+
+        feeling = match_emotional(clause, self._lexicon_words("feeling_words"))
+        if feeling is not None:
+            room_source = ""
+            room_name = ""
+            if not feeling.room:
+                inferred = self._infer_room(member, key, states, settings)
+                if inferred is not None:
+                    feeling = replace(feeling, room=inferred[1])
+                    room_source, room_name = inferred[2], inferred[1]
+            actions = build_emotional_actions(
+                feeling, states, resolver, view_patterns
+            )
+            if actions:
+                summary = self._emotional_reply(feeling, actions)
+                if room_name:
+                    summary = f"按{room_name}推断，{summary}"
+                return _ClauseOutcome(
+                    plan=ClausePlan(
+                        clause=clause,
+                        kind="感受",
+                        summary=summary,
+                        actions=actions,
+                        entities=self._refs_for_actions(actions),
+                        room_source=room_source,
+                        room_name=room_name,
+                    )
+                )
+        return _ClauseOutcome(failure="unresolved")
+
+    def _refs_for_actions(self, actions: list[dict[str, Any]]) -> list[EntityRef]:
+        refs: list[EntityRef] = []
+        seen: set[str] = set()
+        for action in actions:
+            entity_id = str(action.get("entity_id") or "")
+            if not entity_id or entity_id in seen:
+                continue
+            seen.add(entity_id)
+            refs.append(
+                EntityRef(
+                    entity_id=entity_id,
+                    name=self._name_of(entity_id),
+                    area_id=self._entity_area(entity_id),
+                    domain=str(action.get("domain") or entity_id.split(".", 1)[0]),
+                    can_control=True,
+                )
+            )
+        return refs
+
+    def _plan_scene(
+        self,
+        rule: SceneRule,
+        clause: str,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+    ) -> _ClauseOutcome:
+        actions: list[dict[str, Any]] = []
+        for template in rule.actions:
+            expanded = self._expand_action(template, states, resolver, view_patterns)
+            if expanded is None:
+                return _ClauseOutcome(failure="unresolved")
+            actions.extend(expanded)
+        if not actions:
+            return _ClauseOutcome(failure="unresolved")
+        return _ClauseOutcome(
+            plan=ClausePlan(
+                clause=clause,
+                kind="场景",
+                summary=f"已执行场景「{rule.name}」。",
+                actions=actions,
+                entities=self._refs_for_actions(actions),
+            )
+        )
+
+    def _plan_grammar(
+        self,
+        intent: ParsedIntent,
+        clause: str,
+        member,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+        key: tuple[int, int],
+    ) -> _ClauseOutcome:
+        if intent.kind == "query":
+            reply = self._query_reply(intent, states, resolver, view_patterns, member)
+            if reply is None:
+                return _ClauseOutcome(failure="unresolved")
+            return _ClauseOutcome(
+                plan=ClausePlan(
+                    clause=clause, kind="查询", summary=reply, is_query=True
+                )
+            )
+        if intent.kind == "scene":
+            rule = self._scene_by_name(intent.scene or "")
+            if rule is None:
+                return _ClauseOutcome(failure="unresolved")
+            return self._plan_scene(rule, clause, states, resolver, view_patterns)
+        if intent.kind != "control" or not intent.service:
+            return _ClauseOutcome(failure="unresolved")
+
+        room_source = ""
+        room_name = ""
+        scope = self._bare_scope(
+            intent, member, states, resolver, view_patterns, settings, key
+        )
+        if scope is not None:
+            # 裸设备词多房间：推断不出不退回 voice 群控，整句落慢路径
+            if not scope["inferred_refs"]:
+                return _ClauseOutcome(failure="ambiguous")
+            entities = scope["inferred_refs"]
+            room_source, room_name = scope["inferred"][2], scope["inferred"][1]
+        else:
+            resolution = resolver.resolve(
+                intent.target,
+                intent.domain,
+                states,
+                explicit_all=intent.explicit_all,
+                member=member,
+                view_patterns=view_patterns,
+                want_control=True,
+            )
+            if resolution.status != "ok" or not resolution.entities:
+                return _ClauseOutcome(failure="unresolved")
+            entities = resolution.entities
+
+        executable = self._filter_already_satisfied(intent, entities, states, settings)
+        if executable:
+            actions = self._build_actions(intent, executable)
+            summary = self._success_reply(intent, actions, executable)
+        else:
+            actions = []
+            names = "、".join(ref.name for ref in entities[:3])
+            suffix = "等设备" if len(entities) > 3 else ""
+            summary = f"{names}{suffix}本来就是{self._target_label(intent)}。"
+        if room_name:
+            summary = f"按{room_name}推断，{summary}"
+        if intent.domain == "media_player":
+            kind = "媒体"
+        elif str(intent.service).startswith("set_"):
+            kind = "数值调节"
+        elif intent.domain == "lock":
+            kind = "门锁"
+        else:
+            kind = "开关"
+        return _ClauseOutcome(
+            plan=ClausePlan(
+                clause=clause,
+                kind=kind,
+                summary=summary,
+                actions=actions,
+                entities=entities,
+                room_source=room_source,
+                room_name=room_name,
+                op=intent.op or "",
+            )
+        )
+
+    def _plan_voice(
+        self,
+        clause: str,
+        member,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+    ) -> ClausePlan | None:
+        """voice parser 分句规划：status ok 才取 actions，query 取回复；
+        clarify/reject/None 一律视为该分句解析不全（整句落慢路径）。"""
+        if self._voice is None or not settings.get("voice_enabled", True):
+            return None
+        try:
+            result = self._voice.parse(
+                clause,
+                states=states,
+                resolver=resolver,
+                member=member,
+                view_patterns=view_patterns,
+                settings=settings,
+            )
+        except Exception:  # noqa: BLE001 - 解析异常按解析不全处理
+            logger.exception("fast_path.composite_voice_failed")
+            self._counters["voice_error"] += 1
+            return None
+        if result is None:
+            return None
+        if result.status == "query":
+            return ClausePlan(
+                clause=clause, kind="查询", summary=result.reply, is_query=True
+            )
+        if result.status != "ok":
+            return None
+        domains = {str(action.get("domain") or "") for action in result.actions}
+        services = {str(action.get("service") or "") for action in result.actions}
+        if domains & {"scene", "script"}:
+            kind = "场景"
+        elif domains == {"media_player"}:
+            kind = "媒体"
+        elif any(service.startswith("set_") for service in services):
+            kind = "数值调节"
+        else:
+            kind = "开关"
+        entities = [
+            EntityRef(
+                entity_id=target.entity_id,
+                name=target.name,
+                area_id=target.area_id,
+                domain=target.domain,
+                can_control=True,
+            )
+            for target in result.targets
+        ]
+        return ClausePlan(
+            clause=clause,
+            kind=kind,
+            summary=result.reply,
+            actions=[dict(action) for action in result.actions],
+            entities=entities or self._refs_for_actions(result.actions),
+        )
+
 
     # ---------- 定时 ----------
 
@@ -1081,20 +2079,18 @@ class FastPathEngine:
 
     # ---------- 多设备并列 ----------
 
-    async def _try_multi_device(
+    def _plan_multi_device(
         self,
-        member,
         text: str,
+        member,
         states: dict[str, dict],
         resolver: EntityResolver,
         view_patterns: list[str] | None,
-        settings: dict[str, Any],
-        key: tuple[int, int],
-    ) -> RouteResult | None:
-        """「打开客厅灯和卧室灯」「客厅和卧室的灯都关掉」类并列开关。
+    ) -> ClausePlan | None:
+        """「打开客厅灯和卧室灯」「客厅和卧室的灯都关掉」类同动作并列规划。
 
-        只做同动作并列：每个分段必须唯一解析，任一分段拿不准就整句落慢路径，
-        不部分执行。不同动作的复合句（关灯然后开空调）不在此处理。
+        每个分段必须唯一解析，任一分段拿不准返回 None（整句落慢路径，
+        不部分执行）。不同动作的复合句不在此处理，交组合层分句规划。
         """
         from app.fastpath.grammar import DOMAIN_WORDS, service_for
 
@@ -1107,6 +2103,7 @@ class FastPathEngine:
         verbs = (
             ("打开", "on"), ("开启", "on"), ("启动", "on"), ("拉开", "on"),
             ("关闭", "off"), ("关掉", "off"), ("关上", "off"), ("熄灭", "off"),
+            ("拉上", "off"), ("合上", "off"),
             ("开", "on"), ("关", "off"),
         )
         op: str | None = None
@@ -1173,36 +2170,57 @@ class FastPathEngine:
                     "data": {},
                 }
             )
+        names = "、".join(ref.name for ref in entities)
+        return ClausePlan(
+            clause=text,
+            kind="多设备",
+            summary=f"已{'打开' if op == 'on' else '关闭'}{names}。",
+            actions=actions,
+            entities=entities,
+            op=op,
+        )
+
+    async def _try_multi_device(
+        self,
+        member,
+        text: str,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        settings: dict[str, Any],
+        key: tuple[int, int],
+    ) -> RouteResult | None:
+        plan = self._plan_multi_device(text, member, states, resolver, view_patterns)
+        if plan is None:
+            return None
         if not self._allow_rate(
             member.id, int(settings["member_rate_limit_per_minute"])
         ):
             self._counters["rate_limited"] += 1
             return RouteResult(status="denied", reply="操作太频繁了，请稍后再试。")
         guard = await self._guard.check(
-            actions, member=member, source="chat_fast_path"
+            plan.actions, member=member, source="chat_fast_path"
         )
-        intent = ParsedIntent(kind="control", op=op, original=text)
+        intent = ParsedIntent(kind="control", op=plan.op, original=text)
         if not guard.passed:
             reason = "; ".join(guard.reasons)[:300]
             await self._audit(
                 member,
                 "fast_path.denied",
                 target=text[:80],
-                detail={"reasons": guard.reasons, "actions": actions},
+                detail={"reasons": guard.reasons, "actions": plan.actions},
             )
             self._counters["denied"] += 1
             return RouteResult(
                 status="denied",
                 reply=f"该操作被安全策略拦截：{reason}",
-                actions=actions,
+                actions=plan.actions,
             )
         if guard.requires_confirm:
             return await self._proposal(member, intent, guard)
-        names = "、".join(ref.name for ref in entities)
-        reply = f"已{'打开' if op == 'on' else '关闭'}{names}。"
         self._counters["multi_device"] += 1
         return await self._execute(
-            member, intent, guard.actions, key, entities, reply=reply
+            member, intent, guard.actions, key, plan.entities, reply=plan.summary
         )
 
     # ---------- 控制 ----------
@@ -1217,6 +2235,7 @@ class FastPathEngine:
         settings: dict[str, Any],
         key: tuple[int, int],
         preselected: list[EntityRef] | None = None,
+        reply_note: str = "",
     ) -> RouteResult | None:
         if not self._allow_rate(member.id, int(settings["member_rate_limit_per_minute"])):
             self._counters["rate_limited"] += 1
@@ -1265,7 +2284,7 @@ class FastPathEngine:
             suffix = "等设备" if len(entities) > 3 else ""
             return RouteResult(
                 status="executed",
-                reply=f"{names}{suffix}本来就是{self._target_label(intent)}。",
+                reply=f"{reply_note}{names}{suffix}本来就是{self._target_label(intent)}。",
                 actions=[],
             )
 
@@ -1289,7 +2308,10 @@ class FastPathEngine:
         if guard.requires_confirm:
             return await self._proposal(member, intent, guard)
 
-        return await self._execute(member, intent, guard.actions, key, executable)
+        result = await self._execute(member, intent, guard.actions, key, executable)
+        if reply_note and result.status == "executed":
+            result.reply = reply_note + result.reply
+        return result
 
     async def _handle_voice(
         self,
@@ -1560,8 +2582,9 @@ class FastPathEngine:
         succeeded = 0
         failure = ""
 
-        # 同一服务、同一参数的多个实体合并成一次 HA 调用，减少往返
-        groups: dict[tuple[str, str, str], dict[str, Any]] = {}
+        # 相邻的同一服务、同一参数动作合并成一次 HA 调用，减少往返；
+        # 只合并相邻项，保住组合指令的分句执行顺序（关→开→关不被重排）。
+        groups: list[dict[str, Any]] = []
         for action in actions:
             data = action.get("data") or {}
             group_key = (
@@ -1569,20 +2592,22 @@ class FastPathEngine:
                 str(action["service"]),
                 json.dumps(data, sort_keys=True, ensure_ascii=False),
             )
-            group = groups.setdefault(
-                group_key,
-                {
+            if groups and groups[-1]["key"] == group_key:
+                group = groups[-1]
+            else:
+                group = {
+                    "key": group_key,
                     "domain": action["domain"],
                     "service": action["service"],
                     "data": data,
                     "entity_ids": [],
                     "actions": [],
-                },
-            )
+                }
+                groups.append(group)
             group["entity_ids"].append(action.get("entity_id"))
             group["actions"].append(action)
 
-        for group in groups.values():
+        for group in groups:
             payload = dict(group["data"])
             entity_ids = [entity_id for entity_id in group["entity_ids"] if entity_id]
             if len(entity_ids) == 1:
@@ -1776,14 +2801,25 @@ class FastPathEngine:
         resolver: EntityResolver,
         view_patterns: list[str] | None,
     ) -> RouteResult | None:
-        if intent.query in ("temperature", "humidity"):
-            reply = self._metric_reply(intent, states)
-            if reply is None:
-                self._fallback_reasons["no_metric"] += 1
-                return None
-            self._counters["query"] += 1
-            return RouteResult(status="executed", reply=reply)
+        reply = self._query_reply(intent, states, resolver, view_patterns, member)
+        if reply is None:
+            reason = "no_metric" if intent.query in ("temperature", "humidity") else "no_query_entity"
+            self._fallback_reasons[reason] += 1
+            return None
+        self._counters["query"] += 1
+        return RouteResult(status="executed", reply=reply)
 
+    def _query_reply(
+        self,
+        intent: ParsedIntent,
+        states: dict[str, dict],
+        resolver: EntityResolver,
+        view_patterns: list[str] | None,
+        member,
+    ) -> str | None:
+        """只读查询回复（单句查询与组合查询分句共用）；答不了返回 None。"""
+        if intent.query in ("temperature", "humidity"):
+            return self._metric_reply(intent, states)
         if intent.query != "state":
             return None
         resolution = resolver.resolve(
@@ -1796,7 +2832,6 @@ class FastPathEngine:
             want_control=False,
         )
         if resolution.status not in ("ok", "ambiguous") or not resolution.entities:
-            self._fallback_reasons["no_query_entity"] += 1
             return None
         refs = resolution.entities
         if len(refs) == 1:
@@ -1805,19 +2840,17 @@ class FastPathEngine:
             label = _STATE_LABELS.get(str(state.get("state")), str(state.get("state") or "未知"))
             stamp = self._updated_label(state)
             suffix = f"（状态更新于 {stamp}）" if stamp else ""
-            reply = f"{ref.name}当前是{label}{suffix}。"
-        else:
-            on = [
-                ref.name
-                for ref in refs
-                if str((states.get(ref.entity_id) or {}).get("state")) in ("on", "open")
-            ]
-            unit = UNIT_BY_DOMAIN.get(refs[0].domain, "台设备")
-            reply = f"共有 {len(refs)} {unit}，{len(on)} 个开着。"
-            if on:
-                reply = f"共有 {len(refs)} {unit}，{len(on)} 个开着：" + "、".join(on[:5]) + "。"
-        self._counters["query"] += 1
-        return RouteResult(status="executed", reply=reply)
+            return f"{ref.name}当前是{label}{suffix}。"
+        on = [
+            ref.name
+            for ref in refs
+            if str((states.get(ref.entity_id) or {}).get("state")) in ("on", "open")
+        ]
+        unit = UNIT_BY_DOMAIN.get(refs[0].domain, "台设备")
+        reply = f"共有 {len(refs)} {unit}，{len(on)} 个开着。"
+        if on:
+            reply = f"共有 {len(refs)} {unit}，{len(on)} 个开着：" + "、".join(on[:5]) + "。"
+        return reply
 
     def _metric_reply(self, intent: ParsedIntent, states: dict[str, dict]) -> str | None:
         candidates = self._metric_candidates(intent, states)
@@ -1978,6 +3011,7 @@ class FastPathEngine:
         states: dict[str, dict],
         settings: dict[str, Any],
         key: tuple[int, int],
+        reply_note: str = "",
     ) -> RouteResult | None:
         """按情感词映射出的动作执行；走与场景一致的安全策略与执行流程。"""
         if not self._allow_rate(member.id, int(settings["member_rate_limit_per_minute"])):
@@ -2004,7 +3038,8 @@ class FastPathEngine:
             return await self._proposal(member, intent, guard)
 
         result = await self._execute(
-            member, intent, guard.actions, key, reply=self._emotional_reply(feeling, guard.actions)
+            member, intent, guard.actions, key,
+            reply=reply_note + self._emotional_reply(feeling, guard.actions),
         )
         if result.status == "executed":
             self._counters["emotional_executed"] += 1
@@ -2149,21 +3184,40 @@ class FastPathEngine:
         actions: list[dict[str, Any]],
         entities: list[EntityRef] | None = None,
     ) -> str:
-        verb = "关闭" if intent.service in _OFF_SERVICES else "打开"
-        if intent.service == "set_temperature" and intent.data.get("temperature") is not None:
-            verb = f"调到 {intent.data['temperature']:g} 度"
-        elif intent.service == "set_hvac_mode":
-            verb = "切换模式"
-        elif intent.service == "set_brightness":
-            verb = f"调到 {intent.data.get('brightness_pct')}%"
-        if len(actions) == 1:
-            if entities:
-                name = entities[0].name
-            else:
-                name = self._name_of(str(actions[0].get("entity_id") or ""))
-            return f"已{verb}{name}。"
+        if not actions:
+            return "已处理。"
+        name = (
+            entities[0].name
+            if entities
+            else self._name_of(str(actions[0].get("entity_id") or ""))
+        )
         domain = str(actions[0].get("domain") or "")
         unit = UNIT_BY_DOMAIN.get(domain, "台设备")
+        target = name if len(actions) == 1 else f"{len(actions)} {unit}"
+        service = intent.service or str(actions[0].get("service") or "")
+        data = intent.data or actions[0].get("data") or {}
+        if service == "set_temperature" and data.get("temperature") is not None:
+            return f"已把{target}调到 {data['temperature']:g} 度。"
+        if service == "set_hvac_mode":
+            mode_label = {
+                "heat": "制热", "cool": "制冷", "dry": "除湿",
+                "fan_only": "送风", "auto": "自动",
+            }.get(data.get("hvac_mode"), "对应")
+            return f"已把{target}切到{mode_label}模式。"
+        if service == "turn_on" and data.get("brightness_pct") is not None:
+            return f"已把{target}亮度调到 {data['brightness_pct']}%。"
+        media_labels = {
+            "volume_up": "音量调大", "volume_down": "音量调小",
+            "media_play": "开始播放", "media_pause": "暂停播放",
+            "media_next_track": "切到下一首", "media_previous_track": "切到上一首",
+        }
+        if service in media_labels:
+            return f"已把{target}{media_labels[service]}。"
+        if service == "volume_mute":
+            return f"已把{target}{'静音' if data.get('is_volume_muted') else '取消静音'}。"
+        verb = "关闭" if service in _OFF_SERVICES else "打开"
+        if len(actions) == 1:
+            return f"已{verb}{name}。"
         return f"已{verb} {len(actions)} {unit}。"
 
     def _name_of(self, entity_id: str) -> str:

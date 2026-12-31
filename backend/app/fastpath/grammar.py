@@ -31,7 +31,7 @@ DOMAIN_ALIASES = {
     "lock": "lock",
 }
 
-OFF_VERBS = ("关闭", "关掉", "关上", "熄灭", "关了", "关")
+OFF_VERBS = ("关闭", "关掉", "关上", "拉上", "合上", "熄灭", "关了", "关")
 ON_VERBS = ("打开", "开启", "启动", "拉开", "开了", "开")
 OFF_ON = tuple(sorted(OFF_VERBS + ON_VERBS, key=len, reverse=True))
 
@@ -395,9 +395,16 @@ def _parse_special(text: str, original: str) -> ParsedIntent | None:
 
 
 def _parse_generic(text: str, original: str) -> ParsedIntent | None:
+    # 「把开着的灯关掉」类状态限定：限定词里的开/关不是动作动词，
+    # 先换成动词中性的说法再找动词，限定词本身也不是目标名，
+    # 作用域为该类全部（已满足状态的设备由引擎过滤，只动开着的那些）。
+    state_qualified = any(
+        qualifier in text for qualifier in ("开着的", "关着的", "亮着的")
+    )
+    probe = text.replace("开着的", "亮着的").replace("关着的", "暗着的")
     best: tuple[int, int, str] | None = None
     for verb in OFF_ON:
-        index = text.find(verb)
+        index = probe.find(verb)
         if index < 0:
             continue
         candidate = (index, -len(verb), verb)
@@ -407,9 +414,13 @@ def _parse_generic(text: str, original: str) -> ParsedIntent | None:
         return None
 
     index, _, verb = best
-    raw_target = _clean_target(text[:index] + text[index + len(verb) :])
-    if not raw_target and len(text) > len(verb):
-        raw_target = _clean_target(text[index + len(verb) :])
+    raw_target = _clean_target(probe[:index] + probe[index + len(verb) :])
+    if not raw_target and len(probe) > len(verb):
+        raw_target = _clean_target(probe[index + len(verb) :])
+    if state_qualified:
+        for qualifier in ("亮着的", "暗着的"):
+            raw_target = raw_target.replace(qualifier, "")
+        raw_target = _clean_target(raw_target)
     domain = detect_domain(raw_target) or detect_domain(text)
     op = "off" if verb in OFF_VERBS else "on"
     resolved_domain, service = service_for(op, domain)
@@ -419,7 +430,7 @@ def _parse_generic(text: str, original: str) -> ParsedIntent | None:
         domain=resolved_domain,
         service=service,
         target=raw_target,
-        explicit_all=has_all_word(raw_target),
+        explicit_all=has_all_word(raw_target) or state_qualified,
         original=original,
     )
 

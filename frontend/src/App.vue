@@ -30,6 +30,7 @@ const navItems = [
   { path: '/scenes', label: '场景与自动化', adminOnly: true },
   { path: '/timers', label: '定时任务' },
   { path: '/proposals', label: '提案审批' },
+  { path: '/candidates', label: '候选规则', adminOnly: true },
   { path: '/memories', label: '记忆' },
   { path: '/audit', label: '审计', adminOnly: true },
   { path: '/config', label: '配置', adminOnly: true },
