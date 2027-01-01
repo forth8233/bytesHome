@@ -12,7 +12,13 @@ import structlog
 from pydantic import BaseModel, ValidationError
 
 from app.llm.json_parse import extract_json_object
-from app.llm.providers import get_provider
+from app.llm.providers import (
+    build_chat_payload,
+    extract_cache_tokens,
+    extract_reasoning,
+    get_provider,
+    resolve_privacy,
+)
 from app.services.config_service import ConfigService
 
 logger = structlog.get_logger(__name__)
@@ -30,6 +36,8 @@ class LLMResult:
     data: dict[str, Any] | None = None
     prompt_tokens: int = 0
     completion_tokens: int = 0
+    cache_hit_tokens: int = 0
+    privacy_blocked: bool = False
     duration_ms: int = 0
     error: str | None = None
     reasoning_content: str | None = None
@@ -65,6 +73,7 @@ class LLMClient:
         schema_name: str = "result",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        data_class: str = "general",
     ) -> LLMResult:
         settings = settings or self._config.llm_settings("primary")
         provider = str(settings.get("provider") or "")
@@ -82,31 +91,30 @@ class LLMClient:
             result.error = str(exc)
             return result
         base_url = base_url or meta["default_base_url"]
+        if not base_url:
+            result.error = "base_url is required for this provider"
+            return result
 
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": messages,
-            "n": 1,
-            "max_tokens": int(max_tokens or settings.get("max_tokens") or 1024),
-        }
+        if self._privacy_blocked(settings, data_class):
+            # 隐私硬规则：习惯摘要类数据默认不走 online_overseas provider。
+            result.privacy_blocked = True
+            result.error = (
+                f"privacy rule blocked habit_summary call to overseas provider "
+                f"{provider} (llm_privacy.allow_overseas_habit_summary=false)")
+            logger.warning("llm.privacy_blocked", provider=provider,
+                           model=model, data_class=data_class)
+            await self._record_usage(result)
+            return result
+
         temp = temperature if temperature is not None else settings.get("temperature")
-        if temp is not None and not meta.get("ignores_temperature"):
-            payload["temperature"] = float(temp)
-
-        if json_schema is not None and meta.get("supports_json_schema"):
-            payload["response_format"] = {
-                "type": "json_schema",
-                "json_schema": {"name": schema_name, "schema": json_schema, "strict": False},
-            }
-            result.tier = 1
-        elif meta.get("supports_json_object"):
-            payload["response_format"] = {"type": "json_object"}
-            if meta.get("json_object_needs_prompt_hint"):
-                payload["messages"] = _ensure_json_hint(payload["messages"])
-            result.tier = 2
-        elif json_schema is not None:
-            result.tier = 3
-            payload["messages"] = _ensure_json_hint(payload["messages"])
+        payload, result.tier = build_chat_payload(
+            provider, model, messages,
+            max_tokens=int(max_tokens or settings.get("max_tokens") or 1024),
+            temperature=float(temp) if temp is not None else None,
+            json_schema=json_schema,
+            schema_name=schema_name,
+            ensure_json_hint=_ensure_json_hint,
+        )
 
         timeout = float(settings.get("timeout") or 60)
         started = time.perf_counter()
@@ -118,7 +126,7 @@ class LLMClient:
                     response = await client.post(
                         f"{base_url.rstrip('/')}/chat/completions",
                         headers={
-                            "Authorization": f"Bearer {api_key or 'ollama'}",
+                            "Authorization": f"Bearer {api_key or 'local'}",
                             "Content-Type": "application/json",
                         },
                         json=payload,
@@ -149,10 +157,11 @@ class LLMClient:
         usage = body.get("usage") or {}
         result.prompt_tokens = int(usage.get("prompt_tokens") or 0)
         result.completion_tokens = int(usage.get("completion_tokens") or 0)
+        result.cache_hit_tokens = extract_cache_tokens(provider, model, usage)
         choices = body.get("choices") or []
         message = (choices[0].get("message") or {}) if choices else {}
         result.content = str(message.get("content") or "")
-        result.reasoning_content = message.get("reasoning_content")
+        result.reasoning_content = extract_reasoning(provider, model, message)
         await self._record_usage(result)
         return result
 
@@ -165,6 +174,7 @@ class LLMClient:
         schema_name: str = "result",
         temperature: float | None = None,
         max_tokens: int | None = None,
+        data_class: str = "general",
     ) -> LLMResult:
         result = await self.chat(
             messages,
@@ -173,6 +183,7 @@ class LLMClient:
             schema_name=schema_name,
             temperature=temperature,
             max_tokens=max_tokens,
+            data_class=data_class,
         )
         if not result.ok:
             return result
@@ -200,10 +211,39 @@ class LLMClient:
         temperature: float | None = None,
         max_tokens: int | None = None,
         settings: dict[str, Any] | None = None,
+        data_class: str = "general",
     ) -> LLMResult:
         # settings 由调用方经 slow_path_settings_hook 选定（预算超限切备用）；
         # None 时行为不变：primary 优先、失败再 fallback。
         primary = settings or self._config.llm_settings("primary")
+        if self._privacy_blocked(primary, data_class):
+            # 主模型被隐私硬规则拦截：直接降级 fallback（若其合规），
+            # 否则返回明确的拦截结果，绝不把习惯摘要发往境外。
+            fallback = self._config.llm_settings("fallback")
+            if fallback.get("provider") and fallback.get("model_name") \
+                    and not self._privacy_blocked(fallback, data_class):
+                logger.warning("llm.privacy_downgrade_to_fallback",
+                               primary=primary.get("provider"),
+                               fallback=fallback.get("provider"),
+                               data_class=data_class)
+                fb = await self.structured(
+                    messages, model_cls, settings=fallback,
+                    schema_name=schema_name, temperature=temperature,
+                    max_tokens=max_tokens, data_class=data_class)
+                fb.attempts = 1
+                return fb
+            blocked = LLMResult(
+                provider=str(primary.get("provider") or ""),
+                model=str(primary.get("model_name") or ""),
+                messages=messages, privacy_blocked=True,
+                error=(f"privacy rule blocked habit_summary call to overseas "
+                       f"provider {primary.get('provider')} and no compliant "
+                       f"fallback is configured"))
+            logger.warning("llm.privacy_blocked_no_fallback",
+                           provider=primary.get("provider"),
+                           data_class=data_class)
+            await self._record_usage(blocked)
+            return blocked
         result = await self.structured(
             messages,
             model_cls,
@@ -211,6 +251,7 @@ class LLMClient:
             schema_name=schema_name,
             temperature=temperature,
             max_tokens=max_tokens,
+            data_class=data_class,
         )
         result.attempts = 1
         if result.parsed_ok:
@@ -235,6 +276,7 @@ class LLMClient:
                 schema_name=schema_name,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                data_class=data_class,
             )
             retry.attempts = 2
             if retry.parsed_ok:
@@ -246,7 +288,8 @@ class LLMClient:
             fallback.get("provider") == primary.get("provider")
             and fallback.get("model_name") == primary.get("model_name"))
         if not already_fallback and fallback.get("provider") \
-                and fallback.get("model_name"):
+                and fallback.get("model_name") \
+                and not self._privacy_blocked(fallback, data_class):
             fb = await self.structured(
                 messages,
                 model_cls,
@@ -254,12 +297,34 @@ class LLMClient:
                 schema_name=schema_name,
                 temperature=temperature,
                 max_tokens=max_tokens,
+                data_class=data_class,
             )
             fb.attempts = result.attempts + 1
             if not fb.parsed_ok and result.error:
                 fb.error = f"primary: {result.error} | fallback: {fb.error}"
             return fb
         return result
+
+    def _privacy_blocked(self, settings: dict[str, Any], data_class: str) -> bool:
+        """习惯摘要类调用 + online_overseas provider + 未显式放行 → 拦截。"""
+        if data_class != "habit_summary":
+            return False
+        provider = str(settings.get("provider") or "")
+        if not provider:
+            return False
+        try:
+            privacy = resolve_privacy(provider, str(settings.get("api_base") or ""))
+        except Exception:  # noqa: BLE001 - 未知 provider 交给后续校验报错
+            return False
+        if privacy != "online_overseas":
+            return False
+        try:
+            global_cfg = self._config.global_settings()
+        except Exception:  # noqa: BLE001
+            global_cfg = {}
+        allow = bool((global_cfg.get("llm_privacy") or {}).get(
+            "allow_overseas_habit_summary"))
+        return not allow
 
     async def _record_usage(self, result: LLMResult) -> None:
         key = f"usage.llm.{datetime.now().strftime('%Y-%m-%d')}"
@@ -270,6 +335,11 @@ class LLMClient:
             current["completion_tokens"] = int(current.get("completion_tokens") or 0) + (
                 result.completion_tokens
             )
+            current["cache_hit_tokens"] = int(
+                current.get("cache_hit_tokens") or 0) + result.cache_hit_tokens
+            if result.privacy_blocked:
+                current["privacy_blocked"] = int(
+                    current.get("privacy_blocked") or 0) + 1
             if result.error:
                 current["errors"] = int(current.get("errors") or 0) + 1
             try:

@@ -61,6 +61,8 @@ async def extract_and_store_memory(
             schema_name="memory_extraction",
             temperature=0,
             max_tokens=400,
+            # 记忆抽取产出的是习惯/偏好摘要，按 L2b 习惯摘要类走隐私硬规则
+            data_class="habit_summary",
         )
         if not result.parsed_ok or not result.data:
             return

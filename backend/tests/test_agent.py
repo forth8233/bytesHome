@@ -431,7 +431,7 @@ async def test_reasoner_raises_alert_for_high_risk_without_action(client) -> Non
         def __init__(self, data):
             self.data = data
 
-        async def structured_with_fallback(self, messages, model_cls, schema_name=""):
+        async def structured_with_fallback(self, messages, model_cls, schema_name="", **kwargs):
             return LLMResult(parsed_ok=True, data=self.data)
 
     class NotifierStub:

@@ -3,7 +3,8 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from fastapi import APIRouter, HTTPException, Request, status
+from fastapi import APIRouter, HTTPException, Query, Request, status
+from fastapi.responses import PlainTextResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -53,6 +54,56 @@ class FeishuConfigIn(BaseModel):
     instances: list[FeishuInstanceIn] = Field(default_factory=list, max_length=10)
 
 
+class QQInstanceIn(BaseModel):
+    name: str = Field(default="", max_length=16)
+    enabled: bool = False
+    app_id: str = Field(default="", max_length=128)
+    app_secret: str | None = Field(default=None, max_length=256)
+    push_enabled: bool = True
+    remark: str = Field(default="", max_length=64)
+
+
+class QQConfigIn(BaseModel):
+    instances: list[QQInstanceIn] = Field(default_factory=list, max_length=10)
+
+
+class WeComInstanceIn(BaseModel):
+    name: str = Field(default="", max_length=32)
+    enabled: bool = False
+    corpid: str = Field(default="", max_length=128)
+    corpsecret: str | None = Field(default=None, max_length=256)
+    agent_id: str = Field(default="", max_length=64)
+    callback_token: str | None = Field(default=None, max_length=256)
+    encoding_aes_key: str | None = Field(default=None, max_length=256)
+    webhook_url: str | None = Field(default=None, max_length=512)
+    push_enabled: bool = True
+    remark: str = Field(default="", max_length=64)
+
+
+class WeComConfigIn(BaseModel):
+    instances: list[WeComInstanceIn] = Field(default_factory=list, max_length=10)
+
+
+class WeixinClawInstanceIn(BaseModel):
+    name: str = Field(default="", max_length=32)
+    enabled: bool = False
+    push_enabled: bool = True
+    remark: str = Field(default="", max_length=64)
+
+
+class WeixinClawConfigIn(BaseModel):
+    instances: list[WeixinClawInstanceIn] = Field(default_factory=list, max_length=10)
+
+
+class WeixinLoginIn(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+
+
+class WeixinVerifyCodeIn(BaseModel):
+    name: str = Field(min_length=1, max_length=32)
+    code: str = Field(min_length=1, max_length=16)
+
+
 class AsrConfigIn(BaseModel):
     # 语音识别全局配置；api_key 留空表示沿用已保存的密钥
     enabled: bool = False
@@ -64,7 +115,7 @@ class AsrConfigIn(BaseModel):
 
 
 class IdentityIn(BaseModel):
-    channel: str = Field(min_length=1, max_length=16)
+    channel: str = Field(min_length=1, max_length=32)
     external_id: str = Field(min_length=1, max_length=128)
     member_id: int
     display_name: str = Field(default="", max_length=64)
@@ -153,6 +204,133 @@ async def save_feishu(
     return manager.status()
 
 
+@router.put("/qq")
+async def save_qq(
+    payload: QQConfigIn, user: AdminUser, request: Request, session: DbSession
+) -> dict[str, Any]:
+    manager = _manager(request)
+    for item in payload.instances:
+        if item.enabled and not item.app_id.strip():
+            raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "QQ AppID 不能为空")
+    app_ids = [i.app_id.strip() for i in payload.instances if i.app_id.strip()]
+    if len(app_ids) != len(set(app_ids)):
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, "QQ AppID 不能重复")
+    views = await manager.save_qq_instances(
+        [item.model_dump() for item in payload.instances])
+    add_audit(session, member_id=user.id, action="channel.qq.save", target="qq",
+              detail={"count": len(views),
+                      "enabled": [v["app_id"] for v in views if v["enabled"]]})
+    await session.commit()
+    await manager.apply()
+    return manager.status()
+
+
+@router.put("/wecom")
+async def save_wecom(
+    payload: WeComConfigIn, user: AdminUser, request: Request, session: DbSession
+) -> dict[str, Any]:
+    manager = _manager(request)
+    views = await manager.save_wecom_instances(
+        [item.model_dump() for item in payload.instances])
+    add_audit(session, member_id=user.id, action="channel.wecom.save",
+              target="wecom", detail={"count": len(views)})
+    await session.commit()
+    await manager.apply()
+    return manager.status()
+
+
+@router.put("/weixin-claw")
+async def save_weixin_claw(
+    payload: WeixinClawConfigIn, user: AdminUser, request: Request,
+    session: DbSession,
+) -> dict[str, Any]:
+    manager = _manager(request)
+    views = await manager.save_weixin_claw_instances(
+        [item.model_dump() for item in payload.instances])
+    add_audit(session, member_id=user.id, action="channel.weixin_claw.save",
+              target="weixin_claw", detail={"count": len(views)})
+    await session.commit()
+    await manager.apply()
+    return manager.status()
+
+
+@router.post("/weixin-claw/login/start")
+async def start_weixin_login(
+    payload: WeixinLoginIn, user: AdminUser, request: Request, session: DbSession
+) -> dict[str, Any]:
+    """发起微信 ClawBot 扫码登录，返回二维码链接供配置页展示。"""
+    manager = _manager(request)
+    try:
+        state = await manager.start_weixin_login(payload.name)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+    add_audit(session, member_id=user.id, action="channel.weixin_claw.login_start",
+              target=payload.name, detail={})
+    await session.commit()
+    return state
+
+
+@router.post("/weixin-claw/login/verify-code")
+async def submit_weixin_verify_code(
+    payload: WeixinVerifyCodeIn, _: AdminUser, request: Request
+) -> dict[str, Any]:
+    manager = _manager(request)
+    try:
+        return manager.submit_weixin_verify_code(payload.name, payload.code)
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+
+
+def _wecom_adapter(request: Request, name: str):
+    manager = _manager(request)
+    adapter = manager.dispatcher.adapters().get(name)
+    if adapter is None or not hasattr(adapter, "handle_callback_message"):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "企业微信实例未运行")
+    return adapter
+
+
+@router.get("/wecom/callback/{name}")
+async def wecom_callback_verify(
+    name: str, request: Request,
+    msg_signature: str = Query(default=""),
+    timestamp: str = Query(default=""),
+    nonce: str = Query(default=""),
+    echostr: str = Query(default=""),
+) -> PlainTextResponse:
+    """企业微信自建应用回调验证（公网可达，靠签名+解密校验，无管理员鉴权）。"""
+    from app.channels.wecom import WeComCryptoError
+
+    adapter = _wecom_adapter(request, name)
+    try:
+        plain = adapter.handle_callback_verify(
+            msg_signature=msg_signature, timestamp=timestamp,
+            nonce=nonce, echostr=echostr)
+    except WeComCryptoError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    return PlainTextResponse(plain)
+
+
+@router.post("/wecom/callback/{name}")
+async def wecom_callback_message(
+    name: str, request: Request,
+    msg_signature: str = Query(default=""),
+    timestamp: str = Query(default=""),
+    nonce: str = Query(default=""),
+) -> PlainTextResponse:
+    """企业微信自建应用消息回调（公网可达，验签解密后进 dispatcher）。"""
+    from app.channels.wecom import WeComCryptoError
+
+    adapter = _wecom_adapter(request, name)
+    body = (await request.body()).decode("utf-8", errors="replace")
+    try:
+        result = adapter.handle_callback_message(
+            msg_signature=msg_signature, timestamp=timestamp,
+            nonce=nonce, body_xml=body)
+    except WeComCryptoError as exc:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, str(exc)) from exc
+    return PlainTextResponse(result)
+
+
 @router.post("/feishu/reload")
 async def reload_channels(user: AdminUser, request: Request, session: DbSession) -> dict[str, Any]:
     manager = _manager(request)
@@ -229,18 +407,12 @@ async def list_identities(_: AdminUser, session: DbSession) -> list[dict[str, An
 async def create_identity(
     payload: IdentityIn, user: AdminUser, request: Request, session: DbSession
 ) -> dict[str, Any]:
-    base = _feishu_base(payload.channel)
-    if base is None:
-        raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, f"暂不支持的渠道：{payload.channel}"
-        )
     _check_external_id(payload.channel, payload.external_id.strip())
     manager = _manager(request)
-    # 只允许绑定到当前已配置的飞书应用实例上，避免存进一个永远收不到消息的渠道名
-    active = {item["name"] for item in manager.status()["feishu"]["instances"]}
-    if payload.channel not in active:
+    # 只允许绑定到当前已配置的渠道实例上，避免存进一个永远收不到消息的渠道名
+    if payload.channel not in manager.configured_instance_names():
         raise HTTPException(
-            status.HTTP_422_UNPROCESSABLE_ENTITY, f"未配置的飞书应用：{payload.channel}"
+            status.HTTP_422_UNPROCESSABLE_ENTITY, f"未配置的渠道实例：{payload.channel}"
         )
     member = await session.get(Member, payload.member_id)
     if member is None:

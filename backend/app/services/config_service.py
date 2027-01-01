@@ -189,6 +189,9 @@ DEFAULT_GLOBAL: dict[str, Any] = {
     "household": {"mode": "single", "multi_tenant": False},
     # D5：在线模型默认关闭；开启须在 LLM 配置时显式勾选 online_model_enabled。
     "llm_online": {"enabled": False, "acknowledged": False},
+    # 隐私硬规则：L2b 习惯摘要类调用默认禁止走 online_overseas provider，
+    # 显式放行才允许（数据出境）。拦截时降级 fallback 或明确报错并记录。
+    "llm_privacy": {"allow_overseas_habit_summary": False},
     "llm_rate_limit_per_minute": 30,
     # V1.7-c 成本账：日 token 预算（0=不限，只判定不拦截）；模型单价元/百万 tokens
     "daily_token_budget": 0,

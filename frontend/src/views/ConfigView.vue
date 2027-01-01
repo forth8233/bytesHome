@@ -31,6 +31,8 @@ const llm = reactive({
   fallback_model: '',
   fallback_api_base: '',
   fallback_api_key: '',
+  online_model_enabled: false,
+  allow_overseas_habit_summary: false,
 })
 const providers = ref({})
 
@@ -278,17 +280,62 @@ const permissionEntityOptions = computed(() =>
   })),
 )
 
-const providerOptions = computed(() =>
-  Object.entries(providers.value).map(([value, meta]) => ({
-    label: meta.label || value,
-    value,
-  })),
-)
+const PROVIDER_GROUPS = [
+  ['domestic', '国内'],
+  ['overseas', '国外'],
+  ['aggregator', '聚合 / 供应商'],
+  ['local', '本地'],
+  ['custom', '自定义'],
+]
+const PRIVACY_BADGES = {
+  local: { text: '本地不出家', type: 'success' },
+  online_cn: { text: '国内云', type: 'info' },
+  online_overseas: { text: '数据出境', type: 'warning' },
+}
+function groupedProviderOptions(source) {
+  return PROVIDER_GROUPS.map(([group, label]) => ({
+    type: 'group',
+    label,
+    key: group,
+    children: Object.entries(source || {})
+      .filter(([, meta]) => (meta.group || 'custom') === group)
+      .map(([value, meta]) => ({
+        label: `${meta.label || value} · ${PRIVACY_BADGES[meta.privacy]?.text || ''}`,
+        value,
+      })),
+  })).filter((group) => group.children.length)
+}
+const providerOptions = computed(() => groupedProviderOptions(providers.value))
+function providerPrivacy(provider, baseUrl) {
+  const meta = providers.value[provider]
+  if (!meta) return null
+  const host = (() => { try { return new URL(baseUrl || meta.default_base_url || '').hostname } catch { return '' } })()
+  if (host === 'localhost' || host.endsWith('.local') || host.endsWith('.lan')
+      || /^127\./.test(host) || /^192\.168\./.test(host) || /^10\./.test(host)) return 'local'
+  if (provider === 'minimax' && host.endsWith('.minimax.cn')) return 'online_cn'
+  if (provider === 'custom') return host ? 'online_overseas' : 'local'
+  return meta.privacy || 'online_overseas'
+}
+const primaryPrivacy = computed(() => providerPrivacy(llm.provider, llm.api_base))
+const fallbackPrivacy = computed(() =>
+  llm.fallback_provider ? providerPrivacy(llm.fallback_provider, llm.fallback_api_base) : null)
+const llmIsOnline = computed(() =>
+  primaryPrivacy.value !== 'local' || (fallbackPrivacy.value && fallbackPrivacy.value !== 'local'))
+const llmOverseas = computed(() =>
+  primaryPrivacy.value === 'online_overseas' || fallbackPrivacy.value === 'online_overseas')
+const primaryModelOptions = computed(() =>
+  (providers.value[llm.provider]?.models || []).map((m) => ({ label: m, value: m })))
+const fallbackModelOptions = computed(() =>
+  (providers.value[llm.fallback_provider]?.models || []).map((m) => ({ label: m, value: m })))
 
 // ---------- 消息渠道 ----------
 // 多飞书实例：每行一个自建应用，实例名跟随行保存（feishu / feishu_2 …），
 // 渠道绑定和推送都按实例名路由，增删应用不会让已绑定的账号错位
 const feishuInstances = ref([])
+const qqInstances = ref([])
+const wecomInstances = ref([])
+const weixinClawInstances = ref([])
+const weixinVerifyCodes = reactive({})
 const channelStatus = ref(null)
 const channelIdentities = ref([])
 const identityModal = ref(false)
@@ -306,12 +353,14 @@ const feishuRuntime = computed(() => {
   const list = channelStatus.value?.channels || []
   return (name) => list.find((item) => item.name === name) || null
 })
-// 绑定弹窗的渠道下拉：列出已配置的飞书应用实例（后端只放行这些名字）
+// 绑定弹窗的渠道下拉：列出全部已配置渠道实例（后端只放行这些名字）
 const feishuChannelOptions = computed(() =>
-  (channelStatus.value?.feishu?.instances || []).map((item) => ({
-    label: item.remark || item.name,
-    value: item.name,
-  })),
+  ['feishu', 'qq', 'wecom', 'weixin_claw'].flatMap((kind) =>
+    (channelStatus.value?.[kind]?.instances || []).map((item) => ({
+      label: `${item.remark || item.name}（${kind}）`,
+      value: item.name,
+    })),
+  ),
 )
 const dispatcherStats = computed(() => channelStatus.value?.dispatcher || null)
 // 语音识别：渠道页顶部卡片，密钥回显只给「已保存」标记
@@ -387,7 +436,11 @@ async function loadLlm() {
       configResponse.data.fallback?.api_key === '***'
         ? ''
         : configResponse.data.fallback?.api_key || '',
+    allow_overseas_habit_summary: Boolean(
+      configResponse.data.allow_overseas_habit_summary),
   })
+  // 已保存的在线配置视为已显式开启；切换到在线 provider 时需重新勾选确认
+  llm.online_model_enabled = llmIsOnline.value
 }
 
 async function loadGlobal() {
@@ -847,6 +900,20 @@ async function loadChannels() {
     ...item,
     app_secret: '',
   }))
+  qqInstances.value = (overview.data?.qq?.instances || []).map((item) => ({
+    ...item,
+    app_secret: '',
+  }))
+  wecomInstances.value = (overview.data?.wecom?.instances || []).map((item) => ({
+    ...item,
+    corpsecret: '',
+    callback_token: '',
+    encoding_aes_key: '',
+    webhook_url: '',
+  }))
+  weixinClawInstances.value = (overview.data?.weixin_claw?.instances || []).map(
+    (item) => ({ ...item }),
+  )
   // 语音识别配置：密钥同样只给「已保存」标记
   const asr = overview.data?.asr?.config || {}
   Object.assign(asrForm, {
@@ -869,9 +936,7 @@ async function settleChannelStatus(timeoutMs = 6000) {
     // 徽标渲染源是 channels[]（按 name 匹配），不是 feishu.instances（那是配置列表，无当场状态）
     // 未定态 = 既没连上也没报错（连接中 或 未运行 都算），连上/报错即视为落定
     const channels = data?.channels || []
-    const pending = channels.some(
-      (it) => it.name?.startsWith('feishu') && !it.connected && !it.error,
-    )
+    const pending = channels.some((it) => !it.connected && !it.error)
     if (!pending) return
     await new Promise((resolve) => setTimeout(resolve, 800))
   }
@@ -917,6 +982,113 @@ async function saveFeishuChannels() {
     message.error(errorMessage(error))
   } finally {
     saving.value = false
+  }
+}
+
+function addQqInstance() {
+  qqInstances.value.push({
+    name: '', enabled: false, app_id: '', app_secret: '',
+    app_secret_set: false, push_enabled: true, remark: '',
+  })
+}
+function addWecomInstance() {
+  wecomInstances.value.push({
+    name: '', enabled: false, corpid: '', corpsecret: '', corpsecret_set: false,
+    agent_id: '', callback_token: '', callback_token_set: false,
+    encoding_aes_key: '', encoding_aes_key_set: false,
+    webhook_url: '', webhook_url_set: false,
+    push_enabled: true, remark: '', callback_path: '',
+  })
+}
+function addWeixinClawInstance() {
+  weixinClawInstances.value.push({
+    name: '', enabled: false, logged_in: false, needs_relogin: true,
+    push_enabled: true, remark: '', login_state: '', login_qrcode_url: '',
+    login_message: '',
+  })
+}
+
+async function saveChannelInstances(kind, instances, secretFields) {
+  savingKey.value = kind
+  saving.value = true
+  try {
+    const payload = instances.map((item) => {
+      const row = { ...item }
+      for (const field of secretFields) {
+        if (!row[field]) delete row[field]
+      }
+      return row
+    })
+    const { data } = await api.put(`/channels/${kind.replace('_', '-')}`, {
+      instances: payload,
+    })
+    channelStatus.value = data
+    message.success('已保存，正在重连渠道')
+    await loadChannels()
+    await settleChannelStatus()
+  } catch (error) {
+    message.error(errorMessage(error))
+  } finally {
+    saving.value = false
+  }
+}
+const saveQqChannels = () =>
+  saveChannelInstances('qq', qqInstances.value, ['app_secret'])
+const saveWecomChannels = () =>
+  saveChannelInstances('wecom', wecomInstances.value, [
+    'corpsecret', 'callback_token', 'encoding_aes_key', 'webhook_url',
+  ])
+const saveWeixinClawChannels = () =>
+  saveChannelInstances('weixin_claw', weixinClawInstances.value, [])
+
+async function startWeixinLogin(instance) {
+  try {
+    if (!instance.name) {
+      message.warning('请先保存实例，再扫码登录')
+      return
+    }
+    const { data } = await api.post('/channels/weixin-claw/login/start', {
+      name: instance.name,
+    })
+    instance.login_state = data.state
+    instance.login_qrcode_url = data.qrcode_url
+    instance.login_message = data.message
+    pollWeixinLogin(instance)
+  } catch (error) {
+    message.error(errorMessage(error))
+  }
+}
+
+async function pollWeixinLogin(instance) {
+  // 轮询登录状态直到 confirmed/failed/need_verifycode 落定展示
+  for (let i = 0; i < 120; i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 2000))
+    const { data } = await api.get('/channels')
+    channelStatus.value = data
+    const fresh = (data?.weixin_claw?.instances || []).find(
+      (item) => item.name === instance.name,
+    )
+    if (!fresh) return
+    Object.assign(instance, fresh)
+    if (['confirmed', 'failed'].includes(fresh.login_state)) {
+      message[fresh.login_state === 'confirmed' ? 'success' : 'error'](
+        fresh.login_message || fresh.login_state,
+      )
+      await loadChannels()
+      return
+    }
+  }
+}
+
+async function submitWeixinVerifyCode(instance) {
+  try {
+    await api.post('/channels/weixin-claw/login/verify-code', {
+      name: instance.name,
+      code: weixinVerifyCodes[instance.name] || '',
+    })
+    message.success('配对码已提交')
+  } catch (error) {
+    message.error(errorMessage(error))
   }
 }
 
@@ -1210,8 +1382,23 @@ async function saveHa() {
 
 function onProviderChange(value) {
   const meta = providers.value[value]
-  if (meta && (!llm.api_base || Object.values(providers.value).some((m) => m.default_base_url === llm.api_base))) {
-    llm.api_base = meta.default_base_url || llm.api_base
+  if (!meta) return
+  if (!llm.api_base || Object.values(providers.value).some((m) => m.default_base_url === llm.api_base)) {
+    llm.api_base = meta.default_base_url || ''
+  }
+  const allPresets = Object.values(providers.value).flatMap((m) => m.models || [])
+  if (meta.models?.length && (!llm.model_name || allPresets.includes(llm.model_name))) {
+    llm.model_name = meta.models[0]
+  }
+  llm.online_model_enabled = providerPrivacy(value, llm.api_base) === 'local'
+}
+function onFallbackProviderChange(value) {
+  const meta = providers.value[value]
+  if (!meta) return
+  llm.fallback_api_base = meta.default_base_url || ''
+  if (meta.models?.length) llm.fallback_model = meta.models[0]
+  if (providerPrivacy(value, llm.fallback_api_base) !== 'local') {
+    llm.online_model_enabled = false
   }
 }
 
@@ -1231,6 +1418,8 @@ async function saveLlm() {
       fallback_model: llm.fallback_model || null,
       fallback_api_base: llm.fallback_api_base || null,
       fallback_api_key: llm.fallback_api_key || null,
+      online_model_enabled: Boolean(llm.online_model_enabled),
+      allow_overseas_habit_summary: Boolean(llm.allow_overseas_habit_summary),
     }
     await api.post('/config/llm', payload)
     message.success('LLM 配置已保存')
@@ -1245,13 +1434,21 @@ async function saveLlm() {
 async function testLlm(which) {
   try {
     // 优先携带表单中当前正在编辑的值进行测试，未填的字段回退到已保存配置
-    const payload = {
-      which,
-      provider: llm.provider || null,
-      model_name: llm.model_name || null,
-      api_base: llm.api_base || null,
-      api_key: llm.api_key || null,
-    }
+    const payload = which === 'fallback'
+      ? {
+          which,
+          provider: llm.fallback_provider || null,
+          model_name: llm.fallback_model || null,
+          api_base: llm.fallback_api_base || null,
+          api_key: llm.fallback_api_key || null,
+        }
+      : {
+          which,
+          provider: llm.provider || null,
+          model_name: llm.model_name || null,
+          api_base: llm.api_base || null,
+          api_key: llm.api_key || null,
+        }
     const { data } = await api.post('/config/llm/test', payload)
     message[data.ok ? 'success' : 'error'](data.message)
   } catch (error) {
@@ -1261,11 +1458,13 @@ async function testLlm(which) {
 
 // ---------- 常识库（RAG） ----------
 const embeddingProviderOptions = computed(() =>
-  Object.entries(embeddingProviders.value).map(([value, meta]) => ({
-    label: meta.label || value,
-    value,
-  })),
-)
+  groupedProviderOptions(embeddingProviders.value))
+const embeddingPrivacy = computed(() => {
+  const meta = embeddingProviders.value[embeddingForm.provider]
+  return meta?.privacy || null
+})
+const primaryHasEmbedding = computed(() =>
+  Boolean(providers.value[llm.provider]?.embedding_model))
 const ragPagination = computed(() => ({
   page: ragPage.value,
   pageSize: ragPageSize,
@@ -2715,14 +2914,26 @@ onMounted(loadAll)
           <n-card size="small" title="主模型">
             <div class="form-grid">
               <n-form-item label="Provider">
-                <n-select
-                  v-model:value="llm.provider"
-                  :options="providerOptions"
-                  @update:value="onProviderChange"
-                />
+                <n-space align="center" :wrap="false" style="width: 100%">
+                  <n-select
+                    v-model:value="llm.provider"
+                    :options="providerOptions"
+                    filterable
+                    style="flex: 1"
+                    @update:value="onProviderChange"
+                  />
+                  <n-tag v-if="primaryPrivacy" :type="PRIVACY_BADGES[primaryPrivacy].type" size="small">
+                    {{ PRIVACY_BADGES[primaryPrivacy].text }}
+                  </n-tag>
+                </n-space>
               </n-form-item>
-              <n-form-item label="模型名">
-                <n-input v-model:value="llm.model_name" placeholder="deepseek-chat" />
+              <n-form-item label="模型名（可选预设，可手填）">
+                <n-auto-complete
+                  v-model:value="llm.model_name"
+                  :options="primaryModelOptions"
+                  placeholder="选择预设或手填模型名"
+                  clearable
+                />
               </n-form-item>
               <n-form-item label="API Base">
                 <n-input v-model:value="llm.api_base" />
@@ -2753,15 +2964,29 @@ onMounted(loadAll)
           <n-card size="small" title="备用模型（可选）" style="margin-top: 14px">
             <div class="form-grid">
               <n-form-item label="Provider">
-                <n-select
-                  v-model:value="llm.fallback_provider"
-                  :options="providerOptions"
-                  clearable
-                  placeholder="不启用"
-                />
+                <n-space align="center" :wrap="false" style="width: 100%">
+                  <n-select
+                    v-model:value="llm.fallback_provider"
+                    :options="providerOptions"
+                    filterable
+                    clearable
+                    placeholder="不启用"
+                    style="flex: 1"
+                    @update:value="onFallbackProviderChange"
+                  />
+                  <n-tag v-if="fallbackPrivacy" :type="PRIVACY_BADGES[fallbackPrivacy].type" size="small">
+                    {{ PRIVACY_BADGES[fallbackPrivacy].text }}
+                  </n-tag>
+                </n-space>
               </n-form-item>
-              <n-form-item label="模型名">
-                <n-input v-model:value="llm.fallback_model" :disabled="!llm.fallback_provider" />
+              <n-form-item label="模型名（可选预设，可手填）">
+                <n-auto-complete
+                  v-model:value="llm.fallback_model"
+                  :options="fallbackModelOptions"
+                  :disabled="!llm.fallback_provider"
+                  placeholder="选择预设或手填模型名"
+                  clearable
+                />
               </n-form-item>
               <n-form-item label="API Base">
                 <n-input v-model:value="llm.fallback_api_base" :disabled="!llm.fallback_provider" />
@@ -2780,6 +3005,28 @@ onMounted(loadAll)
               <n-button size="small" :disabled="!llm.fallback_provider" @click="testLlm('fallback')">
                 测试备用模型
               </n-button>
+            </n-space>
+          </n-card>
+
+          <n-card size="small" title="数据与隐私" style="margin-top: 14px">
+            <n-space vertical>
+              <n-checkbox
+                v-if="llmIsOnline"
+                v-model:checked="llm.online_model_enabled"
+              >
+                启用在线模型：设备状态摘要等数据将发送至所选在线服务（D5 显式开启）
+              </n-checkbox>
+              <n-alert v-if="llmOverseas" type="warning" :bordered="false">
+                所选 provider 为国外运营，家庭数据将出境。习惯摘要类调用（记忆抽取、主动提案）
+                默认禁止走国外 provider，会自动降级到合规的备用模型或明确报错。
+              </n-alert>
+              <n-space align="center">
+                <n-switch v-model:value="llm.allow_overseas_habit_summary" />
+                <span>放行习惯摘要走国外 provider（默认关；开启即知悉习惯摘要数据出境）</span>
+              </n-space>
+              <span v-if="providers[llm.provider]?.notes" class="muted">
+                {{ providers[llm.provider].notes }}
+              </span>
             </n-space>
           </n-card>
 
@@ -3299,6 +3546,274 @@ onMounted(loadAll)
             </div>
           </n-card>
 
+          <n-card size="small" title="微信 ClawBot（个人微信官方插件）" style="margin-top: 14px">
+            <template #header-extra>
+              <n-space size="small">
+                <n-button size="small" @click="addWeixinClawInstance">新增实例</n-button>
+                <n-button type="primary" size="small" :loading="savingFor('weixin_claw')" @click="saveWeixinClawChannels">
+                  保存并重连
+                </n-button>
+              </n-space>
+            </template>
+            <n-alert type="info" :bordered="false" style="margin-bottom: 12px">
+              微信官方 ClawBot 插件通道（iLink 协议）：需微信 8.0.70+，在「我 → 设置 → 插件」
+              启用微信 ClawBot 后扫码绑定。官方只支持私聊、不支持群聊，这是个人助理通道。
+              先保存实例，再点「扫码登录」；登录态失效时状态会提示重新扫码。
+            </n-alert>
+            <n-card
+              v-for="(instance, index) in weixinClawInstances"
+              :key="index"
+              size="small"
+              embedded
+              style="margin-bottom: 12px"
+            >
+              <template #header>
+                <n-space align="center" size="small">
+                  <span>{{ instance.remark || instance.name || `实例 ${index + 1}` }}</span>
+                  <n-tag size="small" :type="instance.enabled ? 'info' : 'default'">
+                    {{ instance.enabled ? '启用' : '停用' }}
+                  </n-tag>
+                  <n-tag
+                    v-if="instance.enabled"
+                    size="small"
+                    :type="channelTagType(feishuRuntime(instance.name))"
+                  >
+                    {{ instance.needs_relogin ? '待扫码' : channelTagText(feishuRuntime(instance.name)) }}
+                  </n-tag>
+                </n-space>
+              </template>
+              <template #header-extra>
+                <n-button size="tiny" type="error" quaternary @click="weixinClawInstances.splice(index, 1)">
+                  删除
+                </n-button>
+              </template>
+              <n-form>
+                <div class="form-grid">
+                  <n-form-item label="备注名">
+                    <n-input v-model:value="instance.remark" maxlength="64" placeholder="例如：我的微信" />
+                  </n-form-item>
+                  <n-form-item label="启用">
+                    <n-switch v-model:value="instance.enabled" />
+                  </n-form-item>
+                </div>
+                <n-form-item label="允许主动推送（提案 / 告警）">
+                  <n-switch v-model:value="instance.push_enabled" />
+                </n-form-item>
+              </n-form>
+              <n-space align="center" :wrap="true">
+                <n-button size="small" type="primary" @click="startWeixinLogin(instance)">
+                  {{ instance.logged_in ? '重新扫码登录' : '扫码登录' }}
+                </n-button>
+                <span class="muted">{{ instance.login_message || (instance.logged_in ? '已登录' : '未登录') }}</span>
+              </n-space>
+              <div v-if="instance.login_qrcode_url" style="margin-top: 12px">
+                <n-qr-code :value="instance.login_qrcode_url" :size="180" />
+                <p class="muted">用手机微信扫描二维码绑定 ClawBot。</p>
+              </div>
+              <n-space v-if="instance.login_state === 'need_verifycode'" align="center" style="margin-top: 8px">
+                <n-input
+                  v-model:value="weixinVerifyCodes[instance.name]"
+                  placeholder="输入手机微信显示的数字配对码"
+                  style="width: 240px"
+                />
+                <n-button size="small" @click="submitWeixinVerifyCode(instance)">提交配对码</n-button>
+              </n-space>
+              <n-alert
+                v-if="instance.enabled && feishuRuntime(instance.name)?.error"
+                type="error"
+                :bordered="false"
+                style="margin-top: 8px"
+              >
+                {{ feishuRuntime(instance.name).error }}
+              </n-alert>
+            </n-card>
+          </n-card>
+
+          <n-card size="small" title="QQ 机器人" style="margin-top: 14px">
+            <template #header-extra>
+              <n-space size="small">
+                <n-button size="small" @click="addQqInstance">新增应用</n-button>
+                <n-button type="primary" size="small" :loading="savingFor('qq')" @click="saveQqChannels">
+                  保存并重连
+                </n-button>
+              </n-space>
+            </template>
+            <n-card
+              v-for="(instance, index) in qqInstances"
+              :key="index"
+              size="small"
+              embedded
+              style="margin-bottom: 12px"
+            >
+              <template #header>
+                <n-space align="center" size="small">
+                  <span>{{ instance.remark || instance.name || `应用 ${index + 1}` }}</span>
+                  <n-tag size="small" :type="instance.enabled ? 'info' : 'default'">
+                    {{ instance.enabled ? '启用' : '停用' }}
+                  </n-tag>
+                  <n-tag
+                    v-if="instance.enabled"
+                    size="small"
+                    :type="channelTagType(feishuRuntime(instance.name))"
+                  >
+                    {{ channelTagText(feishuRuntime(instance.name)) }}
+                  </n-tag>
+                </n-space>
+              </template>
+              <template #header-extra>
+                <n-button size="tiny" type="error" quaternary @click="qqInstances.splice(index, 1)">
+                  删除
+                </n-button>
+              </template>
+              <n-form>
+                <div class="form-grid">
+                  <n-form-item label="备注名">
+                    <n-input v-model:value="instance.remark" maxlength="64" placeholder="例如：家庭 QQ 群" />
+                  </n-form-item>
+                  <n-form-item label="启用">
+                    <n-switch v-model:value="instance.enabled" />
+                  </n-form-item>
+                </div>
+                <div class="form-grid">
+                  <n-form-item label="AppID（QQ 开放平台）">
+                    <n-input v-model:value="instance.app_id" placeholder="机器人 AppID" />
+                  </n-form-item>
+                  <n-form-item label="AppSecret">
+                    <n-input
+                      v-model:value="instance.app_secret"
+                      type="password"
+                      show-password-on="click"
+                      :placeholder="instance.app_secret_set ? '已保存，留空不修改' : '填写 AppSecret'"
+                    />
+                  </n-form-item>
+                </div>
+                <n-form-item label="允许主动推送（提案 / 告警）">
+                  <n-switch v-model:value="instance.push_enabled" />
+                </n-form-item>
+              </n-form>
+              <n-alert
+                v-if="instance.enabled && feishuRuntime(instance.name)?.error"
+                type="error"
+                :bordered="false"
+              >
+                {{ feishuRuntime(instance.name).error }}
+              </n-alert>
+            </n-card>
+            <p class="muted" style="margin-bottom: 0">
+              走 QQ 开放平台官方机器人 API（WebSocket 网关收消息），支持私聊与群聊 @ 机器人，
+              无需公网 IP。提案确认在 QQ 内回复「确认 #编号 / 拒绝 #编号」。
+              先给机器人发一条消息，账号会出现在下方待绑定列表。
+            </p>
+          </n-card>
+
+          <n-card size="small" title="企业微信（可选）" style="margin-top: 14px">
+            <template #header-extra>
+              <n-space size="small">
+                <n-button size="small" @click="addWecomInstance">新增实例</n-button>
+                <n-button type="primary" size="small" :loading="savingFor('wecom')" @click="saveWecomChannels">
+                  保存并重连
+                </n-button>
+              </n-space>
+            </template>
+            <n-card
+              v-for="(instance, index) in wecomInstances"
+              :key="index"
+              size="small"
+              embedded
+              style="margin-bottom: 12px"
+            >
+              <template #header>
+                <n-space align="center" size="small">
+                  <span>{{ instance.remark || instance.name || `实例 ${index + 1}` }}</span>
+                  <n-tag size="small" :type="instance.enabled ? 'info' : 'default'">
+                    {{ instance.enabled ? '启用' : '停用' }}
+                  </n-tag>
+                  <n-tag
+                    v-if="instance.enabled"
+                    size="small"
+                    :type="channelTagType(feishuRuntime(instance.name))"
+                  >
+                    {{ channelTagText(feishuRuntime(instance.name)) }}
+                  </n-tag>
+                </n-space>
+              </template>
+              <template #header-extra>
+                <n-button size="tiny" type="error" quaternary @click="wecomInstances.splice(index, 1)">
+                  删除
+                </n-button>
+              </template>
+              <n-form>
+                <div class="form-grid">
+                  <n-form-item label="备注名">
+                    <n-input v-model:value="instance.remark" maxlength="64" placeholder="例如：家庭企微群" />
+                  </n-form-item>
+                  <n-form-item label="启用">
+                    <n-switch v-model:value="instance.enabled" />
+                  </n-form-item>
+                </div>
+                <n-form-item label="群机器人 Webhook（只发不收，推送通知到企微群）">
+                  <n-input
+                    v-model:value="instance.webhook_url"
+                    type="password"
+                    show-password-on="click"
+                    :placeholder="instance.webhook_url_set ? '已保存，留空不修改' : 'https://qyapi.weixin.qq.com/cgi-bin/webhook/send?key=...'"
+                  />
+                </n-form-item>
+                <div class="form-grid">
+                  <n-form-item label="CorpID（自建应用）">
+                    <n-input v-model:value="instance.corpid" placeholder="wwxxxxxxxx" />
+                  </n-form-item>
+                  <n-form-item label="CorpSecret">
+                    <n-input
+                      v-model:value="instance.corpsecret"
+                      type="password"
+                      show-password-on="click"
+                      :placeholder="instance.corpsecret_set ? '已保存，留空不修改' : '填写应用 Secret'"
+                    />
+                  </n-form-item>
+                </div>
+                <div class="form-grid">
+                  <n-form-item label="AgentId">
+                    <n-input v-model:value="instance.agent_id" placeholder="1000002" />
+                  </n-form-item>
+                  <n-form-item label="回调 Token">
+                    <n-input
+                      v-model:value="instance.callback_token"
+                      type="password"
+                      show-password-on="click"
+                      :placeholder="instance.callback_token_set ? '已保存，留空不修改' : '回调配置的 Token'"
+                    />
+                  </n-form-item>
+                </div>
+                <n-form-item label="EncodingAESKey（43 字符）">
+                  <n-input
+                    v-model:value="instance.encoding_aes_key"
+                    type="password"
+                    show-password-on="click"
+                    :placeholder="instance.encoding_aes_key_set ? '已保存，留空不修改' : '回调配置的 EncodingAESKey'"
+                  />
+                </n-form-item>
+                <n-form-item label="允许主动推送（提案 / 告警）">
+                  <n-switch v-model:value="instance.push_enabled" />
+                </n-form-item>
+              </n-form>
+              <n-alert
+                v-if="instance.enabled && feishuRuntime(instance.name)?.error"
+                type="error"
+                :bordered="false"
+              >
+                {{ feishuRuntime(instance.name).error }}
+              </n-alert>
+            </n-card>
+            <p class="muted" style="margin-bottom: 0">
+              群机器人 webhook 只发不收，无需公网地址。自建应用双向收消息需要回调 URL
+              公网可达：在企微管理后台把回调地址填为
+              「https://你的域名{{ wecomInstances[0]?.callback_path || '/api/channels/wecom/callback/wecom' }}」，
+              并与上方 Token / EncodingAESKey 保持一致；没有公网入口时只用群机器人推送即可。
+              个人微信请用上方微信 ClawBot，不要使用非官方 hook（封号风险）。
+            </p>
+          </n-card>
+
           <n-card v-if="pendingAccounts.length" size="small" title="待绑定账号" style="margin-top: 14px">
             <template #header-extra>
               <n-button size="tiny" @click="loadChannels">刷新</n-button>
@@ -3330,7 +3845,7 @@ onMounted(loadAll)
               size="small"
             />
             <p class="muted" style="margin-bottom: 0">
-              渠道账号（飞书 open_id）绑定到成员后，才能通过该渠道下发指令；权限、风控与审计沿用成员本身的设置。
+              渠道账号（飞书 open_id / QQ openid / 企业微信 userid / 微信用户 ID）绑定到成员后，才能通过该渠道下发指令；未绑定账号不会执行任何指令。权限、风控与审计沿用成员本身的设置。
             </p>
           </n-card>
         </n-tab-pane>
@@ -3367,11 +3882,18 @@ onMounted(loadAll)
               <template v-if="!embeddingShared">
                 <div class="form-grid">
                   <n-form-item label="服务商">
-                    <n-select
-                      v-model:value="embeddingForm.provider"
-                      :options="embeddingProviderOptions"
-                      @update:value="onEmbeddingProviderChange"
-                    />
+                    <n-space align="center" :wrap="false" style="width: 100%">
+                      <n-select
+                        v-model:value="embeddingForm.provider"
+                        :options="embeddingProviderOptions"
+                        filterable
+                        style="flex: 1"
+                        @update:value="onEmbeddingProviderChange"
+                      />
+                      <n-tag v-if="embeddingPrivacy" :type="PRIVACY_BADGES[embeddingPrivacy].type" size="small">
+                        {{ PRIVACY_BADGES[embeddingPrivacy].text }}
+                      </n-tag>
+                    </n-space>
                   </n-form-item>
                   <n-form-item label="模型">
                     <n-input
@@ -3426,11 +3948,20 @@ onMounted(loadAll)
                 共用 LLM
               </n-button>
               <span class="muted">
-                默认 MiniMax embo-01，可切换本地 Ollama；测试会发送 1 次 embedding 调用。
+                向量服务商随主 LLM 注册表派生（无向量服务的厂商不在列表）；测试会发送 1 次 embedding 调用。
               </span>
             </n-space>
             <n-alert
-              v-if="embeddingShared"
+              v-if="embeddingShared && !primaryHasEmbedding"
+              type="warning"
+              :bordered="false"
+              style="margin: 10px 0 8px"
+            >
+              当前主 LLM 的 provider 没有向量服务，共用模式下 embedding 不可用；
+              请点击「单独配置」选择带向量模型的服务商（如通义、智谱、OpenAI、本地 Ollama）。
+            </n-alert>
+            <n-alert
+              v-else-if="embeddingShared"
               type="success"
               :bordered="false"
               style="margin: 10px 0 8px"

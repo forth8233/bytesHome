@@ -1,8 +1,8 @@
 """embedding 适配层：独立于 LLMClient（后者只走 /chat/completions）。
 
-双后端可配置：
-- minimax：中国区 api.minimax.cn/v1，请求体字段为 texts（数组），另有 type 方向参数（query/db）；
-- ollama：本地 OpenAI 兼容端点，字段为标准 input。
+后端由 LLM provider 注册表派生：注册表里 embedding_model 非空的厂商
+都可作向量后端，请求体字段为标准 input。例外：
+- minimax：中国区 api.minimax.cn/v1，请求体字段为 texts（数组），另有 type 方向参数（query/db）。
 
 全链路 fail-safe：任何失败返回 ok=False + error 文本，绝不抛异常。
 """
@@ -17,28 +17,42 @@ from typing import Any
 import httpx
 import structlog
 
+from app.llm.providers import PROVIDERS
 from app.services.config_service import ConfigService
 
 logger = structlog.get_logger(__name__)
 
-EMBEDDING_PROVIDERS: dict[str, dict[str, Any]] = {
-    "minimax": {
+def _build_embedding_providers() -> dict[str, dict[str, Any]]:
+    providers: dict[str, dict[str, Any]] = {}
+    for name, meta in PROVIDERS.items():
+        model = meta.get("embedding_model")
+        if not model:
+            continue
+        providers[name] = {
+            "label": meta["label"],
+            "default_base_url": meta["default_base_url"],
+            "default_model": model,
+            "request_field": "input",
+            "requires_api_key": bool(meta.get("requires_api_key")),
+            "supports_side": False,
+            "privacy": meta.get("privacy", "online_overseas"),
+            "group": meta.get("group", "custom"),
+        }
+    # MiniMax 向量走中国区 + 非标准 texts 字段，覆盖派生结果
+    providers["minimax"] = {
         "label": "MiniMax（中国区）",
         "default_base_url": "https://api.minimax.cn/v1",
         "default_model": "embo-01",
         "request_field": "texts",  # 非标准字段，参数名是 texts 而非 input
         "requires_api_key": True,
         "supports_side": True,  # type 方向参数：query / db
-    },
-    "ollama": {
-        "label": "Ollama（本地）",
-        "default_base_url": "http://localhost:11434/v1",
-        "default_model": "nomic-embed-text",
-        "request_field": "input",
-        "requires_api_key": False,
-        "supports_side": False,
-    },
-}
+        "privacy": "online_cn",
+        "group": "domestic",
+    }
+    return providers
+
+
+EMBEDDING_PROVIDERS: dict[str, dict[str, Any]] = _build_embedding_providers()
 
 _VEC_CACHE_CAP = 2048  # 超限整体清空，防内存膨胀
 

@@ -126,6 +126,8 @@ class Reasoner:
         extra = {"settings": slow_settings} if slow_settings else {}
         result = await self._client.structured_with_fallback(
             bundle.messages, AgentProposal, schema_name="agent_proposal",
+            # 主动提案的上下文含家庭习惯摘要，按 L2b 习惯摘要类走隐私硬规则
+            data_class="habit_summary",
             **extra,
         )
         trace_id = await self._write_trace(result, bundle, event)

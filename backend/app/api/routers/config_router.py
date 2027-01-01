@@ -6,7 +6,7 @@ from pydantic import BaseModel, Field
 from app.api.deps import AdminUser, ConfigDep, HADep
 from app.ha.adapter import HAAdapter
 from app.llm.embeddings import EMBEDDING_PROVIDERS, EmbedClient
-from app.llm.providers import PROVIDERS, get_provider, probe
+from app.llm.providers import PROVIDERS, get_provider, probe, resolve_privacy
 from app.safety.whitelist import WhitelistRules
 from app.services.config_service import (
     DEFAULT_EMBEDDING,
@@ -45,6 +45,8 @@ class LLMConfigIn(BaseModel):
     fallback_api_key: str | None = None
     # D5：在线模型默认关闭；配置在线 provider 须显式传 True 表示知情开启
     online_model_enabled: bool = False
+    # 隐私硬规则放行：习惯摘要类调用允许走 online_overseas provider（默认禁止）
+    allow_overseas_habit_summary: bool = False
 
 
 class LLMTestIn(BaseModel):
@@ -186,9 +188,13 @@ async def update_global_config(
 @router.get("/llm")
 async def get_llm_config(_: AdminUser, config: ConfigDep) -> dict[str, Any]:
     fallback = config.get("llm.fallback")
+    global_cfg = config.global_settings()
     return {
         "primary": _mask_llm(config.llm_settings("primary")),
         "fallback": _mask_llm(fallback) if isinstance(fallback, dict) else None,
+        "allow_overseas_habit_summary": bool(
+            (global_cfg.get("llm_privacy") or {}).get(
+                "allow_overseas_habit_summary")),
     }
 
 
@@ -212,8 +218,10 @@ async def update_llm_config(payload: LLMConfigIn, _: AdminUser, config: ConfigDe
     providers = [payload.provider]
     if payload.fallback_provider:
         providers.append(payload.fallback_provider)
+    bases = {payload.provider: payload.api_base or "",
+             payload.fallback_provider: payload.fallback_api_base or ""}
     online = [name for name in providers
-              if get_provider(name).get("privacy") == "online"]
+              if resolve_privacy(name, bases.get(name) or "") != "local"]
     if online and not payload.online_model_enabled:
         # D5：在线模型默认关闭，开启须显式配置并知情（数据出内网）
         raise HTTPException(
@@ -228,7 +236,10 @@ async def update_llm_config(payload: LLMConfigIn, _: AdminUser, config: ConfigDe
     primary = {
         "provider": payload.provider,
         "model_name": payload.model_name,
-        "api_base": payload.api_base or current.get("api_base") or "http://localhost:11434/v1",
+        "api_base": payload.api_base
+        or (current.get("api_base") if current.get("provider") == payload.provider else "")
+        or get_provider(payload.provider).get("default_base_url")
+        or "http://localhost:11434/v1",
         "api_key": api_key,
         "temperature": payload.temperature,
         "timeout": payload.timeout,
@@ -257,6 +268,9 @@ async def update_llm_config(payload: LLMConfigIn, _: AdminUser, config: ConfigDe
     settings = config.global_settings()
     settings["llm_online"] = {"enabled": bool(online),
                               "acknowledged": bool(online)}
+    settings["llm_privacy"] = {
+        "allow_overseas_habit_summary": bool(
+            payload.allow_overseas_habit_summary)}
     await config.set("global", settings)
 
     return {"saved": True, "primary": _mask_llm(primary),
@@ -300,7 +314,11 @@ async def get_embedding_config(_: AdminUser, config: ConfigDep) -> dict[str, Any
         "settings": _mask_embedding(settings),
         "shared": bool(settings.get("shared")),
         "providers": {
-            name: {"label": meta["label"], "default_base_url": meta["default_base_url"]}
+            name: {"label": meta["label"],
+                   "default_base_url": meta["default_base_url"],
+                   "default_model": meta.get("default_model", ""),
+                   "privacy": meta.get("privacy", "online_overseas"),
+                   "group": meta.get("group", "custom")}
             for name, meta in EMBEDDING_PROVIDERS.items()
         },
         "defaults": _mask_embedding(DEFAULT_EMBEDDING),
@@ -324,7 +342,9 @@ async def update_embedding_config(
         # - 正共用主 LLM：继承的 key 绝不能落盘成显式配置（否则切断共用）→ 空，保持继承；
         # - 其余（独立显式配置）：保持既有 key。
         shared_now = bool(current.get("shared"))
-        api_key = "" if (payload.provider != "minimax" or shared_now) else current.get("api_key", "")
+        same_provider = current.get("provider") == payload.provider
+        api_key = current.get("api_key", "") if (
+            same_provider and not shared_now) else ""
 
     # 显式共用（shared=True，来自「共用 LLM」形态的保存）：
     # 服务商/模型/地址/密钥全部存空，读取期由 embedding_settings() 从主 LLM 继承，

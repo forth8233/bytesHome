@@ -1,9 +1,13 @@
 """模型单价自动获取：按当前配置的在线模型厂家，从其官方定价页抓取模型单价。
 
-当前支持：
+当前支持自动抓取：
 - minimax：MiniMax 开放平台定价页（Markdown 表格，单位元/百万 tokens）；
 - deepseek：DeepSeek 官方中文定价页（Markdown 表格，单位元/百万 tokens，取高峰时段价）；
-- ollama：本地模型，直接记 0，不抓取。
+- glm：智谱官方 Markdown 定价页（分档价取最高档，保守口径）；
+- 本地 provider（ollama/lmstudio/vllm 及局域网 custom）：直接记 0，不抓取。
+其余厂商走注册表内置参考价（reference_pricing，标注核对日期；
+input/output 为 None 表示「参考价待核」），手动配置始终优先，
+未知价显式标 missing/reference_pending，绝不静默记 0。
 
 抓取结果缓存在 global.model_pricing_auto，成功缓存 24 小时，失败 10 分钟后重试；
 手动配置的 global.model_pricing 始终优先于自动抓取值。任何抓取失败都不影响统计接口。
@@ -24,14 +28,26 @@ logger = structlog.get_logger(__name__)
 PRICING_URLS: dict[str, str] = {
     "minimax": "https://platform.minimaxi.com/docs/guides/pricing.md",
     "deepseek": "https://api-docs.deepseek.com/zh-cn/quick_start/pricing.md",
+    "glm": "https://docs.bigmodel.cn/cn/guide/start/pricing.md",
 }
-LOCAL_PROVIDERS = {"ollama"}
-LOCAL_PROVIDER_LABELS = {"ollama": "Ollama（本地）"}
+
+from app.llm.providers import PROVIDERS as _LLM_PROVIDERS
+
+LOCAL_PROVIDERS = {
+    name for name, meta in _LLM_PROVIDERS.items() if meta.get("privacy") == "local"
+}
+LOCAL_PROVIDER_LABELS = {
+    name: str(_LLM_PROVIDERS[name].get("label") or name) for name in LOCAL_PROVIDERS
+}
 PROVIDER_LABELS = {
+    name: str(meta.get("label") or name) for name, meta in _LLM_PROVIDERS.items()
+}
+PROVIDER_LABELS.update({
     "minimax": "MiniMax 开放平台",
     "deepseek": "DeepSeek 开放平台",
-    "ollama": "Ollama（本地）",
-}
+    "glm": "智谱开放平台",
+})
+REFERENCE_PRICING_DATE = "2027-01-01"
 
 CACHE_KEY = "model_pricing_auto"
 TTL = timedelta(hours=24)
@@ -182,12 +198,72 @@ def parse_deepseek_pricing(markdown: str) -> dict[str, dict[str, Any]]:
     return prices
 
 
+def parse_glm_pricing(markdown: str) -> dict[str, dict[str, Any]]:
+    """解析智谱官方 Markdown 定价页（元/百万 tokens）。
+
+    表头含「输入单价/输出单价」的表才解析；同一模型多档（按输入长度分档）
+    取最高档，保守口径；「免费」记 0。
+    """
+    prices: dict[str, dict[str, Any]] = {}
+    in_price_table = False
+    for line in markdown.splitlines():
+        cells = _table_cells(line)
+        if not cells:
+            continue
+        joined = " ".join(_clean_cell(cell) for cell in cells)
+        if "输入单价" in joined and "输出单价" in joined:
+            in_price_table = True
+            continue
+        if not in_price_table or len(cells) < 4:
+            continue
+        name = _clean_cell(cells[0]).lower()
+        if not name.startswith("glm") or name.startswith(("-", ":")):
+            continue
+
+        def _value(cell: str) -> float | None:
+            if "免费" in _clean_cell(cell):
+                return 0.0
+            return _price_number(cell)
+
+        input_price = _value(cells[2])
+        output_price = _value(cells[3])
+        if input_price is None or output_price is None:
+            continue
+        entry = prices.setdefault(
+            name, {"input": 0.0, "output": 0.0, "currency": "CNY"})
+        entry["input"] = max(entry["input"], input_price)
+        entry["output"] = max(entry["output"], output_price)
+    return prices
+
+
 def parse_provider_pricing(provider: str, text: str) -> dict[str, dict[str, Any]]:
     if provider == "minimax":
         return parse_minimax_pricing(text)
     if provider == "deepseek":
         return parse_deepseek_pricing(text)
+    if provider == "glm":
+        return parse_glm_pricing(text)
     raise ValueError(f"unsupported pricing provider: {provider}")
+
+
+def reference_pricing() -> dict[str, dict[str, Any]]:
+    """注册表内置参考价（扁平模型名表）；待核条目 input/output 为 None。"""
+    result: dict[str, dict[str, Any]] = {}
+    for provider, meta in _LLM_PROVIDERS.items():
+        for model, price in (meta.get("reference_pricing") or {}).items():
+            if not isinstance(price, dict):
+                continue
+            # 同名模型在不同厂商价格不同（如 gpt-5-mini 直连 vs 聚合），
+            # 键带 provider 前缀，lookup_price 优先按 provider:model 查。
+            result[f"{provider}:{model}"] = {
+                "input": price.get("input"),
+                "output": price.get("output"),
+                "currency": str(price.get("currency") or "CNY"),
+                "provider": provider,
+                "source": "reference",
+                "checked_at": REFERENCE_PRICING_DATE,
+            }
+    return result
 
 
 async def fetch_provider_pricing(
@@ -374,9 +450,12 @@ def lookup_price(
             normalized[str(key).strip().lower()] = entry
     model_key = str(model or "").strip().lower()
     provider_key = str(provider or "").strip().lower()
-    for key in (model_key, provider_key):
+    scoped_key = f"{provider_key}:{model_key}" if provider_key and model_key else ""
+    for key in (scoped_key, model_key, provider_key):
         if key and key in normalized:
             entry = normalized[key]
+            if entry.get("input") is None or entry.get("output") is None:
+                return None  # 参考价待核：显式未知，不冒充 0 价
             return {
                 "input": float(entry.get("input") or 0.0),
                 "output": float(entry.get("output") or 0.0),
@@ -386,6 +465,8 @@ def lookup_price(
         for key in sorted(normalized, key=len):
             if key.startswith(model_key + " "):
                 entry = normalized[key]
+                if entry.get("input") is None or entry.get("output") is None:
+                    return None
                 return {
                     "input": float(entry.get("input") or 0.0),
                     "output": float(entry.get("output") or 0.0),
@@ -404,10 +485,14 @@ def pricing_report(config: Any) -> dict[str, Any]:
     auto = auto if isinstance(auto, dict) else {}
     manual = global_cfg.get("model_pricing") if isinstance(global_cfg, dict) else None
     manual = manual if isinstance(manual, dict) else {}
-    # 手动覆盖自动，本地 ollama 0 价兜底
+    # 优先级：手动 > 自动抓取 > 内置参考价；本地 provider 0 价兜底
+    reference = reference_pricing()
     combined: dict[str, Any] = {
+        **{k: v for k, v in reference.items()
+           if v.get("input") is not None and v.get("output") is not None},
         **auto_pricing_models(global_cfg),
-        "ollama": {"input": 0.0, "output": 0.0, "currency": "CNY"},
+        **{name: {"input": 0.0, "output": 0.0, "currency": "CNY"}
+           for name in LOCAL_PROVIDERS},
         **{k: v for k, v in manual.items() if isinstance(v, dict)},
     }
 
@@ -433,7 +518,17 @@ def pricing_report(config: Any) -> dict[str, Any]:
             source = "manual"
         else:
             price = lookup_price(model, provider, combined)
-            source = "auto" if price is not None else "missing"
+            if price is not None:
+                auto_price = lookup_price(
+                    model, provider, auto_pricing_models(global_cfg))
+                source = "auto" if auto_price is not None else "reference"
+            elif lookup_price(model, provider, reference) is not None:
+                source = "reference"
+            else:
+                # 注册表里有该模型但价格待核，或完全未知：显式标记
+                known_pending = f"{provider}:{model}".lower() in {
+                    str(m).lower() for m in reference}
+                source = "reference_pending" if known_pending else "missing"
         models.append(
             {
                 "provider": provider,

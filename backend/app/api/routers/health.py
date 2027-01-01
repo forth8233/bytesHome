@@ -46,7 +46,7 @@ async def health_components(_: AdminUser, request: Request,
                             session: DbSession, config: ConfigDep,
                             ha: HADep) -> dict[str, Any]:
     """管理员查看各组件与通道状态（V2.0 11；需管理员鉴权，不含密钥）。"""
-    from app.llm.providers import PROVIDERS
+    from app.llm.providers import PROVIDERS, resolve_privacy
     from app.services.control import public_control_state
 
     try:
@@ -58,7 +58,8 @@ async def health_components(_: AdminUser, request: Request,
     primary = config.llm_settings("primary")
     fallback = config.llm_settings("fallback")
     provider = str(primary.get("provider") or "")
-    privacy = (PROVIDERS.get(provider) or {}).get("privacy", "unknown")
+    privacy = (resolve_privacy(provider, str(primary.get("api_base") or ""))
+               if provider in PROVIDERS else "unknown")
     state = request.app.state
     reasoner = getattr(state, "reasoner", None)
     pipeline = getattr(state, "event_pipeline", None)

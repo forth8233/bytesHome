@@ -19,16 +19,29 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.db.models import AuditLog, ChatMessage, ReasoningTrace, SystemConfig, utcnow
-from app.services.pricing import auto_pricing_models, lookup_price
+from app.services.pricing import auto_pricing_models, lookup_price, reference_pricing
 
 # kind -> 路径名；未列出的 kind 原样作为路径名
 KIND_TO_PATH = {"proposal": "proactive", "chat": "slow", "memory": "memory"}
 
-# 默认定价（元/百万 tokens）：本地模型记 0；在线模型单价由用户在配置
-# global.model_pricing 覆盖，未知模型成本记 0 并在结果中标注 priced=False。
+# 默认定价（元/百万 tokens）：本地模型记 0；其余依次用注册表参考价（仅人民币口径，
+# 美元参考价不混入人民币成本账）、自动抓取价、用户手动 global.model_pricing 覆盖。
+# 未知/待核模型成本记 0 并在结果中标注 priced=False，绝不静默当免费。
+from app.services.pricing import LOCAL_PROVIDERS as _LOCAL_PROVIDERS
+
 DEFAULT_MODEL_PRICING: dict[str, dict[str, float]] = {
-    "ollama": {"input": 0.0, "output": 0.0},
+    name: {"input": 0.0, "output": 0.0} for name in _LOCAL_PROVIDERS
 }
+
+
+def _reference_cny_pricing() -> dict[str, dict[str, float]]:
+    return {
+        model.split(":", 1)[-1]: {
+            "input": float(price["input"]), "output": float(price["output"])}
+        for model, price in reference_pricing().items()
+        if price.get("currency") == "CNY"
+        and price.get("input") is not None and price.get("output") is not None
+    }
 
 FAST_AUDIT_ACTIONS = ("fast_path.execute", "fast_path.scene")
 
@@ -71,6 +84,7 @@ async def aggregate_usage(
         # 自动抓取的厂家单价作为基础，手动 model_pricing 覆盖
         pricing = {
             **DEFAULT_MODEL_PRICING,
+            **_reference_cny_pricing(),
             **auto_pricing_models(config),
             **(config.get("model_pricing") or {}),
         }
