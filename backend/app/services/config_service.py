@@ -202,6 +202,17 @@ DEFAULT_GLOBAL: dict[str, Any] = {
     "child_reminder": {"enabled": True, "window_start": "16:30", "window_end": "18:00"},
     "elder_reminder": {"enabled": True, "threshold_hours": 4},
     "retention": {"event_days": 30, "trace_days": 30, "audit_days": 180, "chat_days": 90},
+    # 宿主机时钟偏差校验（SNTP + HTTPS Date 回退）：只报告不改系统时间；
+    # |偏差| 超阈值健康页告警 + 每日最多一条通知。服务器/阈值可配置。
+    "clock_check": {
+        "enabled": True,
+        "threshold_seconds": 60.0,
+        "interval_seconds": 86400.0,
+        "timeout_seconds": 3.0,
+        "ntp_servers": ["ntp.aliyun.com", "cn.pool.ntp.org",
+                        "time.windows.com"],
+        "https_urls": ["https://www.baidu.com", "https://www.qq.com"],
+    },
     "fast_path": {
         "enabled": True,
         "state_max_age_seconds": 60,

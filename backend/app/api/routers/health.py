@@ -127,4 +127,11 @@ async def health_components(_: AdminUser, request: Request,
             "alert_due": bool(getattr(heartbeat, "alert_due", False)),
         } if heartbeat is not None else {"last_beat_at": None,
                                          "alert_due": False},
+        # 宿主机时钟偏差（SNTP/HTTPS Date 校验，只报告不改系统时间）
+        "clock": clock_checker.status()
+        if (clock_checker := getattr(state, "clock_checker", None))
+        is not None else {"status": "unknown", "offset_seconds": None,
+                          "source": None, "checked_at": None,
+                          "threshold_seconds": 60.0,
+                          "hint": "请检查宿主机 NTP 同步"},
     }

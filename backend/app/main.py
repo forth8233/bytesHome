@@ -256,6 +256,28 @@ async def lifespan(app: FastAPI):
 
     retention_task = asyncio.create_task(
         run_retention_loop(SessionFactory, config), name="retention-prune")
+    # 宿主机时钟偏差校验：启动查一次 + 每日查，只报告不改系统时间；
+    # 偏差超阈值走告警 fan-out 给管理员（每日最多一条），不阻塞主链路
+    from app.services.clock_check import ClockChecker
+
+    async def _clock_alert(suggestion: str) -> bool:
+        from sqlalchemy import select as _select
+
+        from app.db.models import Member as _Member
+
+        async with SessionFactory() as _s:
+            admin = await _s.scalar(
+                _select(_Member).where(_Member.role == "admin").limit(1))
+        if admin is None:
+            return False
+        return bool(await multi_notifier.notify_alert(
+            admin, entity_id="system.clock", suggestion=suggestion,
+            risk_level="medium"))
+
+    clock_checker = ClockChecker(config.global_settings,
+                                 alert_fn=_clock_alert)
+    clock_task = asyncio.create_task(clock_checker.run(),
+                                     name="clock-check")
 
     app.state.config_service = config
     app.state.ha_adapter = adapter
@@ -278,6 +300,7 @@ async def lifespan(app: FastAPI):
     app.state.channel_notifier = channel_notifier
     app.state.accumulation_service = accumulation
     app.state.heartbeat = heartbeat
+    app.state.clock_checker = clock_checker
     logger.info("app.started", auto_create_schema=settings.auto_create_schema)
     try:
         yield
@@ -315,6 +338,11 @@ async def lifespan(app: FastAPI):
         heartbeat_task.cancel()
         try:
             await heartbeat_task
+        except asyncio.CancelledError:
+            pass
+        clock_task.cancel()
+        try:
+            await clock_task
         except asyncio.CancelledError:
             pass
         await channel_manager.stop()

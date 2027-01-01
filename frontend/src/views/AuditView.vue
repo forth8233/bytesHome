@@ -180,6 +180,26 @@ onMounted(refreshAll)
                 主动推理统计 {{ Object.keys(health.reasoner || {}).length ? pretty(health.reasoner) : '暂无' }}
               </span>
             </div>
+            <div class="health-item">
+              <strong>宿主机时钟</strong>
+              <n-tag
+                size="small"
+                :type="health.clock?.status === 'ok' ? 'success' : health.clock?.status === 'drift' ? 'error' : 'warning'"
+              >
+                {{ health.clock?.status === 'ok' ? '正常' : health.clock?.status === 'drift' ? '偏差过大' : '未校验' }}
+              </n-tag>
+              <span v-if="health.clock?.offset_seconds != null" class="muted">
+                与网络时间偏差 {{ health.clock.offset_seconds }} 秒
+                （阈值 {{ health.clock.threshold_seconds ?? 60 }} 秒）
+              </span>
+              <span v-if="health.clock?.source" class="muted">来源 {{ health.clock.source }}</span>
+              <span v-if="health.clock?.checked_at" class="muted">
+                最近校验 {{ formatTime(health.clock.checked_at) }}
+              </span>
+              <span v-if="health.clock?.status === 'drift'" class="error-text">
+                请检查宿主机 NTP 同步（程序只报告偏差，不修改系统时间）
+              </span>
+            </div>
           </div>
         </template>
         <div v-else-if="!healthLoading" class="muted">暂无数据</div>
